@@ -1,346 +1,694 @@
 # InfraGate Kafka
 
+[← CommerceETLAV InfraGate](../README.md) |
 [← CommerceETLAV Manager](https://github.com/orbartal/commerce-etlav-manager)
 
-[← CommerceETLAV InfraGate](https://github.com/orbartal/commerce-etlav-infra-gateway)
+This document specifies the Kafka adapter of the CommerceETLAV InfraGate microservice.
 
-InfraGate exposes a small, consistent REST interface for CommerceETLAV Tester. The Kafka adapter translates synchronous HTTP requests into Kafka administrative, inspection, and read operations. A background **prepare** task builds a PostgreSQL index so Tester can use conventional page indices rather than Kafka offsets or cursor APIs.
+Read the [main InfraGate README](../README.md) first for shared architecture, General APIs, global validity, job execution, and REST standards.
 
-### Shared event-reading contract (approved MVP)
+The Kafka adapter provides topic inspection, asynchronous cleanup and enrichment, and paginated retrieval of Kafka events.
 
-The [main InfraGate README](../README.md) defines the common API standard. Both adapters expose:
-
-- `GET /events/summary/all?index=0&size=100` — ordered event ID strings, including Kafka duplicates.
-- `GET /events/details/eventid/{eventId}?index=0&size=10` — paginated normalized full events matching `eventId`.
-- Both endpoints require `READY`. Both use `index >= 0`, `1 <= size <= 1000`, `totalCount`, `responseCount`, and `items`.
-- `totalCount` is the total matching index rows; `responseCount = items.length`. Missing event IDs return `404 EVENT_NOT_FOUND`.
-- Each details item has four top-level fields: `eventId`, `datasetId`, `payload`, `metadata`.
-- `payload` is the original Generator event payload. `metadata.kafka` or `metadata.minio` holds adapter-specific data.
-- Kafka duplicate `eventId` values are allowed. Duplicate payloads are assumed identical in MVP.
-- Only one global Kafka-or-MinIO preparation may run at once. A competing request returns `409 PREPARATION_ALREADY_RUNNING`.
-- Invalid JSON or missing/invalid `eventId` or `datasetId` fails preparation. Incomplete indexes are never readable.
-- Tester owns the authoritative first E2E scenario; adapter-specific sequences here are summaries.
+> **Design status:** Approved Kafka MVP design. This is an implementation specification, not an assertion that the application has been implemented.
 
 ## Table of Contents
 
-1. [Context and Goals](#1-context-and-goals)
-2. [MVP Scope and Future Vision](#2-mvp-scope-and-future-vision)
-3. [Technology Stack](#3-technology-stack)
-4. [Architecture and Components](#4-architecture-and-components)
-5. [Kafka Topic Management](#5-kafka-topic-management)
-6. [Kafka Message Inspection](#6-kafka-message-inspection)
-7. [Topic Preparation and Lifecycle](#7-topic-preparation-and-lifecycle)
-8. [PostgreSQL Data Model](#8-postgresql-data-model)
-9. [Kafka Message Pagination](#9-kafka-message-pagination)
-10. [Kafka REST API](#10-kafka-rest-api)
-11. [Error Handling and Validation](#11-error-handling-and-validation)
-12. [Configuration and Timeouts](#12-configuration-and-timeouts)
-13. [Logging and Recovery](#13-logging-and-recovery)
-14. [Development and Deployment](#14-development-and-deployment)
-15. [Future Extensions](#15-future-extensions)
-16. [References](#16-references)
-17. [Tester Integration — First MVP Test](#17-tester-integration--first-mvp-test)
+- [1. Context and Goals](#1-context-and-goals)
+- [2. MVP Scope and Future Vision](#2-mvp-scope-and-future-vision)
+- [3. Technology Stack](#3-technology-stack)
+- [4. Architecture and Components](#4-architecture-and-components)
+- [5. REST API Organization](#5-rest-api-organization)
+- [6. KG1 — Topics](#6-kg1--topics)
+- [7. KG2 — Enrichment](#7-kg2--enrichment)
+- [8. KG3 — Events](#8-kg3--events)
+- [9. PostgreSQL Data Model](#9-postgresql-data-model)
+- [10. Build Job](#10-build-job)
+- [11. Clean Job](#11-clean-job)
+- [12. Error Handling and Validation](#12-error-handling-and-validation)
+- [13. Configuration and Timeouts](#13-configuration-and-timeouts)
+- [14. Logging and Recovery](#14-logging-and-recovery)
+- [15. Tester Integration](#15-tester-integration)
+- [16. Verification Scenarios](#16-verification-scenarios)
+- [17. Future Extensions](#17-future-extensions)
+- [18. References](#18-references)
 
 ## Table of Diagrams
 
-| ID | Diagram | Section |
-|---|---|---|
-| D1 | Unified InfraGate component architecture | [4.2](#42-component-diagram) |
-| D2 | Kafka preparation lifecycle | [7.7](#77-preparation-lifecycle-diagram) |
-| D3 | First Tester scenario sequence | [17.7](#177-end-to-end-sequence-diagram) |
+- [Diagram D1 — Kafka adapter component architecture](#42-component-diagram)
+- [Diagram D2 — Kafka enrichment lifecycle](#75-status-lifecycle)
+- [Diagram D3 — Kafka SQL entities](#93-entity-relationship-diagram)
+- [Diagram D4 — Asynchronous Build Job](#101-execution-sequence)
+- [Diagram D5 — Asynchronous Clean Job](#111-execution-sequence)
+- [Diagram D6 — Kafka portion of the first E2E Test](#157-e2e-sequence-diagram)
 
 ## Table of Tables
 
-| ID | Table | Section |
-|---|---|---|
-| T1 | MVP and future capabilities | [2.2](#22-capability-matrix) |
-| T2 | Technology stack | [3](#3-technology-stack) |
-| T3 | Topic and index states | [7.3](#73-status-contract) |
-| T4 | SQL schema | [8](#8-postgresql-data-model) |
-| T5 | REST endpoint summary | [10.1](#101-endpoint-summary) |
-| T6 | HTTP errors | [11.2](#112-error-catalog) |
-| T7 | Configuration | [12.1](#121-configuration-properties) |
-| T8 | Tester scenario API calls | [17.5](#175-tester-api-call-summary) |
-
----
+- [Table T1 — MVP and future capabilities](#22-capability-matrix)
+- [Table T2 — Kafka technology stack](#3-technology-stack)
+- [Table T3 — Kafka component responsibilities](#41-component-responsibilities)
+- [Table T4 — Kafka API groups](#51-api-groups)
+- [Table T5 — Kafka REST API map](#52-api-summary)
+- [Table T6 — Conservative emptiness examples](#62-kg1a2--check-emptiness)
+- [Table T7 — Indexed record positions](#71-enrichment-purpose)
+- [Table T8 — Kafka enrichment statuses](#74-enrichment-status-enum)
+- [Table T9 — Kafka metadata](#83-kafka-metadata)
+- [Table T10 — Kafka paging parameters](#88-pagination)
+- [Table T11 — kafka_topic_enrichment columns](#91-kafka_topic_enrichment)
+- [Table T12 — kafka_event_offset columns](#92-kafka_event_offset)
+- [Table T13 — Kafka REST errors](#122-http-errors)
+- [Table T14 — Partial failures and required outcomes](#124-partial-failures)
+- [Table T15 — Adapter configuration requirements](#131-kafka-configuration)
+- [Table T16 — Timeout and concurrency defaults](#133-execution-timeouts)
+- [Table T17 — Kafka-related Test interactions](#156-api-call-summary)
+- [Table T18 — Integration verification cases](#162-integration-tests)
 
 ## 1. Context and Goals
 
-### 1.1 CommerceETLAV event flow
+### 1.1 Event Subsystem
 
-The first MVP scenario exercises the path **Tester → Generator → Kafka → Ingestor → MinIO**. Generator produces events for a predefined scenario and `datasetId`; Ingestor consumes those Kafka events and persists their original JSON envelopes in MinIO. Tester verifies the results through InfraGate, not by embedding Kafka or S3 clients.
+CommerceETLAV generates commerce events and processes them through an event pipeline.
 
-A Generator scenario has a fixed dataset UUID discoverable through `GET /api/v1/scenarios/{scenarioId}`. The same event should be identifiable in Kafka and MinIO, although the two adapters maintain separate indexing and storage logic.
+Generator publishes original events to Kafka. Ingestor consumes these records and persists the events in MinIO.
 
-### 1.2 InfraGate responsibility
+Tester orchestrates a Test and checks the corresponding data from these services. It does not embed Kafka or S3 clients.
 
-- Provide simple, standard, synchronous HTTP request/response APIs to Tester.
-- Hide Kafka `AdminClient`, `KafkaConsumer`, partition offsets, seeking, and other infrastructure details.
-- Prepare a stable view of completed Kafka test data in the background, then offer exact index/size paging.
-- Keep complete Kafka message data in Kafka; PostgreSQL stores only message locators and preparation metadata.
-- Reject unexpected changes to prepared data rather than returning incomplete or misleading results.
-- Keep Kafka and MinIO adapter code and tables isolated while deploying them in **one InfraGate microservice**.
+The project uses Scenario, Task/Test, Dataset, and Event as cross-service domain concepts.
 
-### 1.3 Non-goals
+InfraGate does not own Scenarios, Tasks, Tests, or their expected event collections.
 
-InfraGate is not a production event API, a Kafka broker, a replacement consumer, a Kafka REST Proxy, or a source of business truth. It does not produce test events, own Ingestor's consumer group, or manage test orchestration. Tester manages waits, retries, assertions, and the final test outcome.
+The Kafka adapter operates on a selected Kafka topic and the actual event records in it.
+
+A dataset ID is an original event field. It is not a separate Kafka query scope in the MVP.
+
+Scenario selection, event counts expected by a Test, business rule validation, and comparison of datasets belong to Tester.
+
+### 1.2 Kafka Adapter Responsibilities
+
+- Inspect the actual offsets and emptiness of a selected Kafka topic.
+- Clean the topic's records without deleting or recreating the topic.
+- Build a SQL lookup index over all readable records within the topic.
+- Retrieve event IDs and complete original events through synchronous paginated REST queries.
+- Preserve the actual record order, duplicate identities, and Kafka metadata.
+- Reject unsafe event retrieval when enrichment is incomplete or has become invalid.
+- Report operation outcomes and retain evidence for manual investigation.
+
+The original payload remains in Kafka.
+
+The PostgreSQL index stores only locators, original event IDs, enrichment metadata, and diagnostic information.
+
+### 1.3 Non-Goals
+
+InfraGate is not a Kafka broker, producer, generic Kafka REST proxy, or replacement for Ingestor.
+
+It does not manage the Ingestor consumer group, commit its offsets, or change its processing counters.
+
+InfraGate does not perform business analytics, expected-event assertions, or Scenario-specific data validation.
+
+It performs only the technical checks required to build and use its index correctly.
+
+Tester remains responsible for determining whether a Test passes or fails.
 
 ## 2. MVP Scope and Future Vision
 
-### 2.1 MVP assumptions
+### 2.1 MVP Assumptions
 
-- One local Kafka broker and one target topic with **exactly one partition**.
-- One Tester task executes at a time; only Tester calls InfraGate APIs.
-- Tester stops Generator and Ingestor before preparing/validating the topic; no new messages arrive and no records are deleted during this phase.
-- Kafka retention is configured so test messages remain available for the entire test.
-- One global background preparation operation across **both Kafka and MinIO** at any moment.
-- Full indexing: every readable Kafka message has one PostgreSQL row containing its position, `eventId`, and locator.
-- No Kafka cursor APIs, no external Kafka Bridge, no DB copy of message payloads.
+- One local Kafka broker and one selected test topic with one partition, partition 0.
+- One dataset per topic during the first Test. InfraGate does not enforce or filter by dataset ID.
+- One Tester Task at a time.
+- One InfraGate microservice and one shared PostgreSQL instance.
+- At most one active Build or Clean Job across both infrastructure adapters.
+- Tester is the primary application client. A human may use the APIs for investigation and manual recovery.
+- Tester establishes stable source data before cleanup and from enrichment through validation.
+- Kafka retention preserves the test records long enough for the complete validation.
+- One SQL index row for each readable Kafka record, including duplicate event IDs.
+- No SQL copy of complete Kafka record payloads.
+- No cursor API, external Kafka Bridge, broker replacement, or multi-instance job coordination.
+- No automatic retry, resume, cancellation, or completion notification.
 
-### 2.2 Capability matrix
+A topic with no records can be enriched successfully.
 
-| Capability | MVP | Future |
+InfraGate detects only source changes observable through its inspections and record retrievals. It does not guarantee a transactional Kafka snapshot.
+
+### 2.2 Capability Matrix
+
+**Table T1 — MVP and future capabilities**
+
+| Capability | MVP | Future direction |
 |---|---|---|
-| Topic partition count | One | Multiple partitions with deterministic global ordering |
-| Preparation | One background job globally | Scalable job scheduling if needed |
-| SQL index | Every message offset | Sparse checkpoints (e.g., every 100 or 1,000 messages) |
-| Paging | Zero-based index and size | Same REST contract with sparse seek/read logic |
-| Message body | Read directly from Kafka | Same; optionally other validation strategies |
-| Storage | Shared InfraGate PostgreSQL | Independent scaling/storage if required |
-| Change detection | Offset boundaries plus exact-message verification | Stronger snapshot/epoch validation if needed |
+| Topic partitions | One partition for enrichment | Deterministic ordering across multiple partitions |
+| Dataset scope | Whole topic; one dataset during the Test | Dataset-aware filtering if required |
+| Job execution | One global reusable worker | Multiple workers and scalable scheduling |
+| Index density | One locator per readable record | Sparse offset checkpoints for larger topics |
+| Event retrieval | Read the original record from Kafka | Same API, alternative seek/index strategies |
+| Page ordering | Continuous positions in Kafka offset order | Defined cross-partition ordering |
+| Integrity | Offset boundaries and exact record verification | Stronger snapshot or topic identity checks |
+| Recovery | Preserve failure evidence; manual intervention | Automated recovery and resume |
+| Notification | Tester polls status | Optional completion notifications |
+| Storage | Shared PostgreSQL, isolated adapter tables | Independent scaling if justified |
+
+Future capabilities are not part of the MVP implementation.
 
 ## 3. Technology Stack
 
-| Layer | Choice | Purpose |
+The shared application stack is defined in the root README.
+
+**Table T2 — Kafka technology stack**
+
+| Layer | Choice | Responsibility |
 |---|---|---|
-| Language | Java 27 | Service implementation |
-| Framework | Spring Boot 4 | REST, configuration, lifecycle |
-| Build | Maven | Dependency management and packaging |
-| Kafka client | Apache Kafka Java AdminClient and KafkaConsumer | Topic operations and message retrieval |
-| Persistence | PostgreSQL, dedicated Docker container | Prepared message locators and state |
-| SQL access | Spring JDBC or equivalent lightweight SQL access | Explicit transactions and efficient batch writes |
-| REST documentation | Springdoc/OpenAPI compatible with chosen Spring Boot version | Swagger API documentation |
+| Language | Java 27 | Application implementation |
+| Framework | Spring Boot 4 | REST, configuration, lifecycle, dependency injection |
+| Build | Maven | Dependency management, testing, packaging |
+| Kafka administration | Apache Kafka Java AdminClient | Topic metadata, partition offsets, record deletion |
+| Kafka reads | Apache Kafka Java KafkaConsumer | Assigned-partition scans and exact-offset retrieval |
+| Persistence | PostgreSQL | Kafka-specific enrichment state and locators |
+| SQL access | Spring JDBC or equivalent lightweight SQL access | Explicit SQL, transactions, batch writes |
+| API documentation | Springdoc/OpenAPI compatible with the chosen Spring Boot version | REST contract documentation |
 | Runtime | Docker Compose | Local CommerceETLAV environment |
 
-**Note:** Kafka and MinIO use one InfraGate application and one PostgreSQL instance, but separate tables, adapters, and data-access code. The MinIO adapter uses AWS SDK for Java v2 S3 client as specified in its own document.
+Use client dependency versions compatible with the project runtime.
+
+Build and packaging, Docker services, common schema initialization, and deployment are documented in the root README.
 
 ## 4. Architecture and Components
 
-### 4.1 Component boundaries
+### 4.1 Component Responsibilities
 
-1. **Kafka REST controller:** Validates HTTP inputs and maps errors to the public contract.
-2. **Kafka topic service:** Reads metadata, checks emptiness, and resets topic records.
-3. **Kafka preparation service:** Schedules one background preparation, scans messages, and updates SQL state.
-4. **Kafka pagination service:** Queries SQL locators by position or `eventId` and fetches matching messages by Kafka offset.
-5. **Kafka repositories:** Own Kafka-specific SQL state and message-locator rows.
-6. **Global preparation coordinator:** Enforces a single active Kafka-or-MinIO preparation across the application.
-7. **MinIO adapter:** Independent service logic sharing only application infrastructure and agreed API conventions.
+**Table T3 — Kafka component responsibilities**
 
-### 4.2 Component diagram
+| Component | Responsibility |
+|---|---|
+| Kafka REST controller | Request validation, adapter routing, DTOs, and shared error mapping |
+| Kafka topic service | Inspect topics and offsets; perform the infrastructure part of cleanup |
+| Kafka enrichment service | Build the complete index and record the lifecycle result |
+| Kafka event service | Retrieve ordered pages of IDs and original events |
+| Kafka repositories | Access Kafka-specific PostgreSQL parent and child tables |
+| Shared executor | Admit one active Build or Clean Job globally and execute it on the reusable worker |
+| Shared validity service | Guard operational requests and handle unrecoverable service inconsistency |
+
+General diagnostic APIs, global validity, the job executor, and the error envelope belong to InfraGate as a whole.
+
+The Kafka adapter and MinIO adapter do not share adapter-specific SQL tables or client logic.
+
+There is no separate Kafka gateway process.
+
+### 4.2 Component Diagram
+
+**Diagram D1 — Kafka adapter component architecture**
 
 ```mermaid
-flowchart TD
-    T[Tester] -->|HTTP REST| IG[InfraGate Spring Boot]
-    IG --> KC[Kafka REST Controller]
-    IG --> MC[MinIO REST Controller]
-    KC --> KT[Kafka Topic Service]
-    KC --> KP[Kafka Prepare / Page Services]
-    MC --> MP[MinIO Services]
-    KP --> G[Global Preparation Coordinator]
-    MP --> G
-    KT -->|AdminClient| K[(Kafka Broker)]
-    KP -->|KafkaConsumer seek / poll| K
-    KP -->|Kafka-specific tables| DB[(InfraGate PostgreSQL)]
-    MP -->|MinIO-specific tables| DB
-    MP -->|S3 API| S3[(MinIO)]
+flowchart TB
+    T[Tester]
+    K[(Kafka broker)]
+
+    subgraph IG["InfraGate — one microservice"]
+        direction TB
+        R[Kafka REST controller]
+        S[Kafka topic service]
+        E[Kafka enrichment service]
+        P[Kafka event service]
+        X["Shared job executor<br/>Build and Clean Jobs"]
+        V[Shared validity service]
+        RP[Kafka repositories]
+        DB[("PostgreSQL<br/>Kafka adapter tables")]
+        M["MinIO adapter<br/>Design TODO"]
+
+        R --> V
+        R --> S
+        R --> E
+        R --> P
+        E --> X
+        R -->|Clean Job admission| X
+        X -->|Build| E
+        X -->|Clean| S
+        E --> RP
+        P --> RP
+        S --> RP
+        RP --> DB
+        M --> X
+    end
+
+    T -->|REST command| R
+    T -.->|REST query| R
+    S -->|Admin commands| K
+    S -.->|Admin queries| K
+    K -.->|Scan records| E
+    K -.->|Read exact offsets| P
+
+    classDef service fill:#e8f0fe,stroke:#2563eb,color:#172554;
+    classDef infra fill:#f1f5f9,stroke:#64748b,color:#0f172a;
+    classDef todo fill:#fff3cd,stroke:#b45309,color:#78350f;
+    class T,R,S,E,P,X,V,RP service;
+    class K,DB infra;
+    class M todo;
+    linkStyle 13,14 stroke:#2563eb,stroke-width:2px;
+    linkStyle 15,16,17,18 stroke:#ea580c,stroke-width:2px;
 ```
 
-### 4.3 Synchronous versus asynchronous behavior
+Blue denotes REST communication. Orange denotes Kafka Admin or record-consumption communication.
 
-All HTTP endpoints are ordinary synchronous REST calls. `POST /prepare` **starts** a background task and responds immediately with `202 Accepted`; it does not hold the HTTP request open until indexing completes. `GET /status` is synchronous and supports Tester's non-blocking polling workflow. Other Kafka operations (including reset and page reads) complete within their own configurable request timeouts.
+Commands use solid arrows. Queries and Kafka consumption use dashed arrows.
 
-## 5. Kafka Topic Management
+Kafka record-read arrows show the direction of event data. Internal gray arrows represent application or database calls.
 
-### 5.1 Topic details
+The diagram describes responsibilities rather than mandatory Java class names.
 
-`GET /topics/{topic}/details` returns topic name, partition count, and the current beginning/end offsets for each partition. The MVP requires exactly one partition for preparation and paging; topic details can still reveal the actual partition count.
+### 4.3 Synchronous and Asynchronous Operations
 
-Kafka offsets are positions in a partition, **not** sequential event counts. They may have gaps, and retention/deletion can move the beginning offset.
+The two job admission endpoints are KG1A3 and KG2A1.
 
-### 5.2 Empty check
+Both return HTTP 202 Accepted without waiting for the worker to start or finish.
 
-`GET /topics/{topic}/empty` returns `empty=true` when the beginning offset equals the end offset for every partition. It checks **currently readable records**, not whether the topic has ever received records. No SQL preparation is required.
+The HTTP handler performs fast admission. It does not access Kafka or PostgreSQL for blocking validation, status writes, or cleanup.
 
-### 5.3 Topic reset
+A single reusable worker executes both Build and Clean Jobs.
 
-`POST /topics/{topic}/reset` uses `AdminClient.deleteRecords()` to remove existing readable records up to the captured end offset. InfraGate waits for completion (default timeout 30 seconds), then verifies the topic is empty.
+The first job action persists the running status. The worker performs the adapter operations and records the final outcome.
 
-**Important: Reset does not reset Kafka offsets to zero.** It advances the beginning offset; a new message can have an offset much greater than zero. Never delete/recreate the topic merely to reset its data.
+All other Kafka endpoints are synchronous queries that return within the configured REST operation timeout.
 
-Reset also invalidates the topic's PostgreSQL prepared index. On successful reset, remove its SQL message rows and return it to `NOT_PREPARED`. On a partial/failed reset, mark its index `FAILED`, reject paging, and report an error. A reset while any preparation is running is rejected to prevent interference.
+Status polling is a separate REST call from job admission.
 
-### 5.4 Topic resource protection
+No job UUID, durable queue, status overlay, callback, or cancellation endpoint is needed in MVP.
 
-The MVP runs locally for trusted CommerceETLAV services. Configured topic names may be used to prevent accidental destructive operations against unrelated topics; this is operational safety, not a full authorization framework. Authentication and broader resource policies are future concerns.
+The persisted status may briefly show its previous value after HTTP 202 and before the worker starts. This is an accepted MVP limitation.
 
-## 6. Kafka Message Inspection
+### 4.4 Resource Scope
 
-### 6.1 Complete message representation
+Every Kafka API takes a required topic name as a path parameter.
 
-Kafka details reads return normalized events with four top-level fields, while summaries return event IDs only. The Kafka-specific metadata includes:
+The selected topic is the resource for inspection, cleanup, enrichment, and event retrieval.
+
+Inspection APIs can report actual partitions even though enrichment and paging support only the single-partition MVP topic.
+
+Cleanup operates on the selected test topic, not on a dataset or an individual event ID.
+
+The topic's complete readable record set is indexed.
+
+No API accepts a Tester Task UUID, Tester Scenario UUID, Generator Scenario UUID, or dataset filter.
+
+### 4.5 Kafka Offsets
+
+Offsets identify positions in a Kafka partition.
+
+An offset is not an event sequence number, an event count, or a zero-based SQL page position.
+
+- The beginning offset identifies the lower boundary currently available in the partition.
+- The end offset is exclusive for the target read range.
+- Offsets can have gaps.
+- Retention and record deletion can advance the beginning offset.
+- An empty topic can have nonzero beginning and ending offsets.
+
+For an empty partition, beginning and ending offsets are equal under the approved conservative emptiness rule.
+
+The difference between the boundaries is not necessarily the number of readable records.
+
+## 5. REST API Organization
+
+### 5.1 API Groups
+
+**Table T4 — Kafka API groups**
+
+| Group ID | Name | Responsibility | API count |
+|---|---|---|---:|
+| KG1 | Topics | Inspect offsets, check emptiness, submit cleanup | 3 |
+| KG2 | Enrichment | Submit index construction, retrieve operation status | 2 |
+| KG3 | Events | Retrieve summary pages and detail pages | 2 |
+
+The Kafka adapter has seven APIs. General APIs GG1A1 and GG1A2 are defined in the root README and are not part of these groups.
+
+The permanent API identifiers do not change when the corresponding REST contracts evolve.
+
+### 5.2 API Summary
+
+**Table T5 — Kafka REST API map**
+
+| API ID | HTTP method | Path | Success |
+|---|---|---|---:|
+| KG1A1 | GET | `/api/v1/kafka/topic/topics/{topic}/offsets` | 200 |
+| KG1A2 | GET | `/api/v1/kafka/topic/topics/{topic}/empty` | 200 |
+| KG1A3 | DELETE | `/api/v1/kafka/topic/topics/{topic}/events` | 202 |
+| KG2A1 | POST | `/api/v1/kafka/enrichment/topics/{topic}/prepare` | 202 |
+| KG2A2 | GET | `/api/v1/kafka/enrichment/topics/{topic}/status` | 200 |
+| KG3A1 | GET | `/api/v1/kafka/event/summary/topics/{topic}/events` | 200 |
+| KG3A2 | GET | `/api/v1/kafka/event/details/topics/{topic}/events/{eventId}` | 200 |
+
+All paths are relative to the InfraGate microservice base URL. Do not add an application-level `/infragate` prefix.
+
+Every Kafka API has no request body.
+
+Only KG3A1 and KG3A2 accept pagination query parameters.
+
+All operational Kafka requests require global `valid=true`.
+
+The examples use the illustrative topic `stores.commerce.events`. Actual topic names come from project configuration.
+
+## 6. KG1 — Topics
+
+KG1 inspections communicate directly with Kafka.
+
+Offset and emptiness queries do not depend on prepared SQL data, event IDs, or Ingestor's committed offsets.
+
+### 6.1 KG1A1 — Retrieve Offsets
+
+```http
+GET /api/v1/kafka/topic/topics/{topic}/offsets
+```
+
+- Path parameter: `topic` (Kafka topic name).
+- Query parameters: None.
+- Request body: None.
+- Success: HTTP 200.
+
+Example response:
 
 ```json
 {
-  "topic": "commerce.events",
-  "partition": 0,
-  "offset": 1053,
-  "key": "event-123",
-  "timestamp": "2026-11-07T19:00:00Z",
-  "headers": {},
-  "payload": {
-    "eventId": "event-123",
-    "datasetId": "dataset-456"
-  }
+  "topic": "stores.commerce.events",
+  "partitionCount": 1,
+  "partitions": [
+    {
+      "partition": 0,
+      "beginningOffset": 1050,
+      "endOffset": 1052
+    }
+  ]
 }
 ```
 
-The following example illustrates Kafka technical fields before normalization into `metadata.kafka`. The example uses shortened illustrative identifiers. `key` can be null; headers may be empty. Header values are Kafka byte arrays and require a documented JSON-safe representation (for example, base64 strings); do not silently assume all header values are UTF-8 text. The MVP expects event payloads to be JSON; invalid JSON should produce a clear validation error, not silently disappear.
+Retrieve the current topic's partition collection and actual offset boundaries.
 
-### 6.2 Kafka reads
+Return each partition's beginning offset and exclusive end offset.
 
-InfraGate creates a short-lived Kafka consumer for each event-details-page request. It explicitly assigns the configured partition and uses `seek(partition, offset)` to retrieve the requested messages. It does **not** join or advance Ingestor's consumer group and does not commit offsets.
+The response reports all actual partitions, regardless of the single-partition enrichment restriction.
 
-For each requested SQL locator, InfraGate verifies that the Kafka record's actual topic/partition/offset matches the locator. Missing or mismatched records are critical consistency failures.
+Do not calculate an exact record count from the difference between the boundaries.
 
-### 6.3 Message ordering
+An unknown topic returns HTTP 404 with `TOPIC_NOT_FOUND`. A failed infrastructure query returns the applicable REST error.
 
-The MVP page order is **ascending Kafka offset** in partition 0. SQL `position` is a continuous zero-based sequence, independent of actual Kafka offset values. No cross-partition ordering is defined in MVP.
+### 6.2 KG1A2 — Check Emptiness
 
-## 7. Topic Preparation and Lifecycle
+```http
+GET /api/v1/kafka/topic/topics/{topic}/empty
+```
 
-### 7.1 Why preparation exists
+- Path parameter: `topic`.
+- Query parameters: None.
+- Request body: None.
+- Success: HTTP 200.
 
-Kafka supports seeking to a **known offset**, not random access to the Nth readable message when offsets have gaps. InfraGate first scans the completed topic and builds a lightweight SQL mapping from sequential positions to actual offsets. This allows standard page-index access without a client cursor.
-
-### 7.2 Prepare endpoint
-
-`POST /topics/{topic}/prepare` returns **HTTP 202 Accepted, with no body**, after accepting the background task. If a Kafka or MinIO preparation is already active, return `409 PREPARATION_ALREADY_RUNNING` (including when the same topic is being prepared).
-
-Before calling prepare, Tester must stop Generator and Ingestor so the Kafka data is stable. Stopping only event production is not a substitute for retaining records; broker retention must also be configured appropriately.
-
-### 7.3 Status contract
-
-`GET /topics/{topic}/status` is always synchronous.
-
-| Status | Meaning | `totalItems` | Paging |
-|---|---|---|---|
-| `NOT_PREPARED` | No usable preparation exists | `null` | Rejected |
-| `BUILDING` | Background scan/SQL population running | `null` | Rejected |
-| `READY` | Full scan and SQL index completed | Exact count, including 0 | Allowed |
-| `FAILED` | Preparation failed, interrupted, or data became invalid | `null` | Rejected |
-
-Example:
+Example response:
 
 ```json
 {
-  "topic": "commerce.events",
+  "topic": "stores.commerce.events",
+  "empty": true
+}
+```
+
+Query the current beginning and exclusive end offsets for every partition directly from Kafka.
+
+Return `empty=true` only when the beginning offset equals the end offset for every partition.
+
+Otherwise return `empty=false`.
+
+**Table T6 — Conservative emptiness examples**
+
+| Beginning offset | Exclusive end offset | Empty |
+|---:|---:|---|
+| 0 | 0 | true |
+| 1000 | 1000 | true |
+| 1000 | 1100 | false |
+
+This is a conservative offset comparison, not a record-counting scan.
+
+An offset gap may contain no readable record. The MVP does not certify emptiness in that case unless the boundaries are equal.
+
+A Kafka connection failure is not an empty topic. Return an error rather than `empty=true`.
+
+The operation does not use PostgreSQL and does not require enrichment.
+
+### 6.3 KG1A3 — Submit Clean Job
+
+```http
+DELETE /api/v1/kafka/topic/topics/{topic}/events
+```
+
+- Path parameter: `topic`.
+- Query parameters: None.
+- Request body: None.
+- Successful admission: HTTP 202 Accepted.
+- Response body: None.
+
+This API submits an asynchronous Clean Job using the common executor.
+
+If another job occupies the global execution slot, reject the new request with HTTP 409 and `OPERATION_CONFLICT`.
+
+A successful admission does not mean records have already been deleted.
+
+The worker performs the sequence in Section 11. The caller polls KG2A2 and subsequently verifies emptiness with KG1A2.
+
+The operation deletes the selected topic's records and associated enrichment data.
+
+It does not:
+
+- Delete or recreate the Kafka topic.
+- Modify topic configuration.
+- Reset Kafka offsets to zero.
+- Reset an Ingestor consumer group's committed offsets or counters.
+- Delete another topic or perform MinIO cleanup.
+
+Cleanup of an already-empty topic is valid.
+
+### 6.4 Resource Protection
+
+The MVP is intended for trusted users and the local CommerceETLAV environment.
+
+Constrain destructive requests to the configured test topic scope.
+
+A topic outside the permitted configured scope is an invalid request.
+
+Do not accept arbitrary broker-wide deletion commands or make topic deletion available through this REST interface.
+
+This restriction is operational safety, not a production authorization framework.
+
+Tester stops its relevant publishers and consumers and establishes stable data before initiating cleanup.
+
+## 7. KG2 — Enrichment
+
+### 7.1 Enrichment Purpose
+
+Kafka provides record positions by partition and offset. It does not directly supply an arbitrary page of the Nth readable record.
+
+The adapter builds an index mapping continuous zero-based positions to actual Kafka offsets and original event IDs.
+
+**Table T7 — Indexed record positions**
+
+| SQL position | Kafka offset | Original event ID |
+|---:|---:|---|
+| 0 | 1050 | A |
+| 1 | 1052 | B |
+| 2 | 1053 | A |
+
+The example uses abbreviated event IDs; real event IDs are UUIDs.
+
+SQL positions are continuous. Kafka offsets are preserved, including gaps.
+
+Two records with the same original event ID occupy two separate index rows.
+
+The SQL index allows deterministic index/size paging without exposing Kafka cursors to Tester.
+
+### 7.2 KG2A1 — Submit Build Job
+
+```http
+POST /api/v1/kafka/enrichment/topics/{topic}/prepare
+```
+
+- Path parameter: `topic`.
+- Query parameters: None.
+- Request body: None.
+- Successful admission: HTTP 202 Accepted.
+- Response body: None.
+
+The literal path suffix remains `prepare`. The operation is called a Build Job, and its output is enrichment data.
+
+Submit a new Build Job to the common executor. Reject conflicting admission with HTTP 409 and `OPERATION_CONFLICT`.
+
+A repeated eligible request is an explicit rebuild, not a no-op.
+
+The worker records `ENRICHING` as its first action and constructs the index as described in Section 10.
+
+The request handler does not wait for the status update or perform blocking Kafka or SQL operations.
+
+The caller polls KG2A2 to determine completion.
+
+### 7.3 KG2A2 — Retrieve Status
+
+```http
+GET /api/v1/kafka/enrichment/topics/{topic}/status
+```
+
+- Path parameter: `topic`.
+- Query parameters: None.
+- Request body: None.
+- Success: HTTP 200 for a successful status query.
+
+Return the required topic name, persisted status, and total count. The diagnostic message is optional.
+
+Example successful Build Job:
+
+```json
+{
+  "topic": "stores.commerce.events",
   "status": "READY",
-  "totalItems": 1000,
-  "message": "Topic preparation completed successfully."
+  "totalCount": 1000,
+  "message": "Enrichment completed successfully."
 }
 ```
 
-`message` is optional and may describe any state, including failure. No redundant `isPrepared` flag is used.
+Example running Build Job:
 
-### 7.4 Background steps
+```json
+{
+  "topic": "stores.commerce.events",
+  "status": "ENRICHING",
+  "totalCount": null,
+  "message": "Enrichment started."
+}
+```
 
-1. Acquire the **global** Kafka/MinIO preparation slot atomically.
-2. Mark the topic `BUILDING` and delete its existing SQL message-index rows **in one transaction**.
-3. Capture the topic's beginning and end offsets, and validate the MVP partition count.
-4. Scan records in ascending offset order, bounded by the captured end offset.
-5. Validate each JSON event and insert `(topic, partition, position, offset, event_id)` into PostgreSQL in batches.
-6. Verify the scan is complete and the topic's beginning/end offsets remain unchanged.
-7. Persist `READY`, exact `totalItems`, and captured offset boundaries only after successful completion.
-8. Release the global preparation slot in a `finally`-equivalent path.
+Example running Clean Job:
 
-If any step fails, persist `FAILED` and a useful `message`. Partial SQL rows are not usable and can be removed during failure cleanup or the next preparation. There is **no** automatic retry in MVP; Tester decides whether to rerun preparation.
+```json
+{
+  "topic": "stores.commerce.events",
+  "status": "DELETING",
+  "totalCount": null,
+  "message": "Cleanup in progress."
+}
+```
 
-### 7.5 Rebuild semantics
+Example existing topic without a current enrichment row:
 
-A repeated `POST /prepare` is a **rebuild**, not a no-op. The previous SQL message rows are deleted when the state becomes `BUILDING`. During rebuilding, every paginated read fails. A failed rebuild does **not** reactivate the old index.
+```json
+{
+  "topic": "stores.commerce.events",
+  "status": "NOT_ENRICHED",
+  "totalCount": null
+}
+```
 
-### 7.6 Empty topic
+Example failed job:
 
-Preparing an empty topic is valid: the status becomes `READY`, `totalItems=0`, and page requests return `items: []`.
+```json
+{
+  "topic": "stores.commerce.events",
+  "status": "FAILED",
+  "totalCount": null,
+  "message": "Kafka connection timed out."
+}
+```
 
-### 7.7 Preparation lifecycle diagram
+`totalCount` is the exact number of indexed readable records when the enrichment is enabled, including zero.
+
+It is null for every other status.
+
+The `message` field contains a short explanation, not an original Kafka message, stack trace, or event payload.
+
+A successful status query for a failed job returns HTTP 200. The job failure is represented by the status.
+
+An existing Kafka topic without an enrichment row reports `NOT_ENRICHED`. An unknown topic returns `TOPIC_NOT_FOUND`.
+
+A failed status query returns the applicable REST error. Do not invent a successful status if the infrastructure state cannot be queried.
+
+### 7.4 Enrichment Status Enum
+
+**Table T8 — Kafka enrichment statuses**
+
+| Status | `isEnable` | totalCount | Meaning |
+|---|---|---|---|
+| NOT_ENRICHED | false | null | No current usable index |
+| ENRICHING | false | null | Build Job in progress |
+| READY | true | Exact count | Complete and usable index |
+| DELETING | false | null | Clean Job in progress; index is unusable |
+| FAILED | false | null | Operation failed or index became invalid |
+
+The Kafka status enum contains an immutable Boolean attribute named `isEnable`.
+
+The event-retrieval service checks that attribute instead of comparing directly to a specific enum value.
+
+Only `READY` sets `isEnable=true` in the MVP.
+
+The internal attribute is not an additional JSON response property or SQL Boolean column.
+
+The Kafka enum is approved. The exact MinIO lifecycle enum is subject to the separate MinIO design review.
+
+Global InfraGate validity is independent of a topic's enrichment status.
+
+### 7.5 Status Lifecycle
+
+**Diagram D2 — Kafka enrichment lifecycle**
 
 ```mermaid
 stateDiagram-v2
-    [*] --> NOT_PREPARED
-    NOT_PREPARED --> BUILDING: POST prepare
-    READY --> BUILDING: POST prepare / rebuild
-    FAILED --> BUILDING: POST prepare / retry explicitly
-    BUILDING --> READY: Complete scan and commit
-    BUILDING --> FAILED: Error, timeout, or restart
-    READY --> FAILED: Unexpected Kafka change
-    READY --> NOT_PREPARED: Successful topic reset
-    FAILED --> NOT_PREPARED: Successful topic reset
+    [*] --> NOT_ENRICHED
+    NOT_ENRICHED --> ENRICHING: Build starts
+    READY --> ENRICHING: Rebuild starts
+    FAILED --> ENRICHING: Explicit Build
+    ENRICHING --> READY: Full index committed
+    ENRICHING --> FAILED: Failure or interruption
+    READY --> FAILED: Observed inconsistency
+    NOT_ENRICHED --> DELETING: Clean starts
+    READY --> DELETING: Clean starts
+    FAILED --> DELETING: Explicit Clean
+    DELETING --> NOT_ENRICHED: Successful cleanup
+    DELETING --> FAILED: Failure or interruption
 ```
 
-### 7.8 Global preparation coordination
+The worker writes active statuses when it starts execution, not during HTTP admission.
 
-The single InfraGate instance allows **at most one preparation globally**, whether Kafka or MinIO. Enforce this in the service, not merely in Tester. A shared coordinator serializes admission, rejects conflicting requests with `409`, and releases its slot after completion/failure. On startup, reconcile interrupted `BUILDING` rows across both adapters before accepting new preparation requests. Multi-instance distributed locking is outside MVP.
+Cleanup success removes the enrichment row rather than storing a redundant empty row.
 
-## 8. PostgreSQL Data Model
+A failed or interrupted operation cannot reactivate a previous `READY` index.
 
-Kafka and MinIO use **one InfraGate PostgreSQL instance**, with separate tables and repository code. Kafka does not depend on MinIO's tables.
+### 7.6 Global Job Coordination
 
-### 8.1 Topic preparation table
+Use the single shared InfraGate executor defined in the main README.
 
-| Column | Type (illustrative) | Meaning |
-|---|---|---|
-| `topic` | text, primary key | Kafka topic name |
-| `status` | varchar | `NOT_PREPARED` / `BUILDING` / `READY` / `FAILED` |
-| `total_items` | bigint nullable | Exact count only when `READY` |
-| `beginning_offset` | bigint nullable | Captured beginning offset, partition 0 |
-| `end_offset` | bigint nullable | Captured exclusive end offset, partition 0 |
-| `message` | text nullable | Additional status/error information |
-| `updated_at` | timestamptz | Last state change |
-| `prepared_at` | timestamptz nullable | Successful preparation time |
+Both Kafka job types use the same worker. All adapter jobs share the global limit of one active job.
 
-A missing topic-preparation row is presented as `NOT_PREPARED` if the Kafka topic exists.
+No parallel execution and no queued additional accepted jobs are allowed in MVP.
 
-### 8.2 Kafka message index table
+The request handler checks immediate admission conditions, submits the job, and returns HTTP 202.
 
-| Column | Type (illustrative) | Meaning |
-|---|---|---|
-| `topic` | text | Kafka topic name |
-| `partition_id` | integer | Partition, 0 in MVP |
-| `position` | bigint | Continuous zero-based page position |
-| `message_offset` | bigint | Actual Kafka offset |
-| `event_id` | text | Generator event identifier; duplicates allowed |
+The successful execution result is subsequently recorded in PostgreSQL.
 
-Suggested primary key: `(topic, position)`; unique locator: `(topic, partition_id, message_offset)`. Add a non-unique index `(topic, event_id, position)` for paged duplicate lookups and ordered `WHERE topic = ? ORDER BY position` queries. The SQL index contains **no payloads, headers, or full message content**.
+The worker slot is released only after the job has actually stopped, including after failure or timeout.
 
-### 8.3 Transactions and consistency
+The caller's HTTP timeout or disconnection does not cancel an admitted job.
 
-- Begin rebuild: mark `BUILDING` and delete old rows atomically.
-- Batch insert new locators while status remains `BUILDING`.
-- Finish: validate scan and commit `READY` plus exact count and boundaries.
-- Read page: check `READY` and fetch the SQL locator range in a consistent database transaction/snapshot.
-- Invalidate: mark `FAILED` if Kafka data changes, preventing further pages.
-- Reset: remove SQL index only after successful Kafka reset and verification.
+The executor admission restriction does not introduce an in-memory enrichment status reservation or overlay.
 
-Use SQL migrations (for example Flyway) so both adapters' schemas are reproducible. Schema and table names are internal and may evolve without changing REST APIs.
+## 8. KG3 — Events
 
-## 9. Kafka Event Pagination
+Both APIs serve an existing topic's enrichment index.
 
-### 9.1 Summary API
+They require global `valid=true` and a status with `isEnable=true`.
 
-`GET /topics/{topic}/events/summary/all?index=0&size=100`
+The source must remain stable and observable consistency checks must succeed.
 
-Returns ordered event ID strings from the prepared SQL index. Each Kafka record has one index row, so duplicate IDs appear repeatedly.
+### 8.1 KG3A1 — Event Summaries
+
+```http
+GET /api/v1/kafka/event/summary/topics/{topic}/events?index=0&size=100
+```
+
+- Path parameter: `topic`.
+- Query parameters: `index`, default 0; `size`, default 100; maximum 1000.
+- Request body: None.
+- Success: HTTP 200.
+
+Example response:
 
 ```json
 {
@@ -348,488 +696,1382 @@ Returns ordered event ID strings from the prepared SQL index. Each Kafka record 
   "size": 100,
   "totalCount": 3,
   "responseCount": 3,
-  "items": ["event-A", "event-B", "event-A"]
+  "items": [
+    "a7f00000-0000-4000-8000-000000000001",
+    "a7f00000-0000-4000-8000-000000000002",
+    "a7f00000-0000-4000-8000-000000000001"
+  ]
 }
 ```
 
-### 9.2 Details API
+Retrieve the requested page of original event ID strings from `kafka_event_offset`, ordered by SQL position.
 
-`GET /topics/{topic}/events/details/eventid/{eventId}?index=0&size=10`
+The total count is the complete number of indexed records in this topic's enrichment.
 
-Returns **all matching records with pagination**, not a single message. `totalCount` counts all SQL matches for the ID, including duplicates. Order by SQL `position`, which is ascending Kafka offset in partition 0. Query the non-unique `(topic, event_id, position)` index, then seek to the selected offsets and retrieve the complete Kafka records. No payloads are stored in PostgreSQL.
+Every matching record contributes one ID to the results, including duplicates.
+
+SQL supplies the result items. No full message payload retrieval is required for this API.
+
+Kafka boundary checks verify the index's observable consistency; they do not replace the SQL index or provide the result IDs.
+
+### 8.2 KG3A2 — Event Details
+
+```http
+GET /api/v1/kafka/event/details/topics/{topic}/events/{eventId}?index=0&size=10
+```
+
+- Path parameters: `topic`, and `eventId` (original event UUID).
+- Query parameters: `index`, default 0; `size`, default 10; maximum 1000.
+- Request body: None.
+- Success: HTTP 200.
+
+Query SQL for the total number of matching index rows, then retrieve the requested ordered page of record locators.
+
+Use the exact indexed partition and actual Kafka offset to retrieve each original record.
+
+Return every selected record in a normalized event object.
+
+Example response:
 
 ```json
 {
   "index": 0,
   "size": 10,
-  "totalCount": 2,
-  "responseCount": 2,
+  "totalCount": 1,
+  "responseCount": 1,
   "items": [
     {
-      "eventId": "event-A",
-      "datasetId": "dataset-D",
-      "payload": {"example": "Generator payload"},
-      "metadata": {"kafka": {"topic": "commerce.events", "partition": 0, "offset": 1050, "key": "event-A", "timestamp": "2026-11-07T19:00:00Z", "headers": {}}}
-    },
-    {
-      "eventId": "event-A",
-      "datasetId": "dataset-D",
-      "payload": {"example": "Generator payload"},
-      "metadata": {"kafka": {"topic": "commerce.events", "partition": 0, "offset": 1052, "key": "event-A", "timestamp": "2026-11-07T19:00:00Z", "headers": {}}}
+      "eventId": "a7f00000-0000-4000-8000-000000000001",
+      "datasetId": "550e8400-e29b-41d4-a716-446655440000",
+      "payload": {
+        "eventId": "a7f00000-0000-4000-8000-000000000001",
+        "datasetId": "550e8400-e29b-41d4-a716-446655440000",
+        "eventSequence": 1,
+        "eventType": "ORDER_ITEM_ADDED",
+        "retailClientId": "CLIENT-001"
+      },
+      "metadata": {
+        "topic": "stores.commerce.events",
+        "partition": 0,
+        "offset": 1050,
+        "key": "550e8400-e29b-41d4-a716-446655440000",
+        "timestamp": "2026-09-20T18:42:10.000Z",
+        "headers": [
+          {
+            "key": "source",
+            "valueBase64": "Z2VuZXJhdG9y"
+          }
+        ]
+      }
     }
   ]
 }
 ```
 
-Kafka headers contain bytes; encode values safely (for example, base64), never assume UTF-8. `key` may be null. Preserve Kafka timestamps and technical metadata without adding them to `payload`.
+The example payload is shortened for readability. An actual response must return the complete original Generator event.
 
-### 9.3 Shared paging rules
+The four top-level properties follow the shared event retrieval contract.
 
-- `index`: zero-based, default 0 for both APIs.
-- `size`: default 100 for summary, 10 for details; maximum 1000 for both.
-- Reject negative index, nonpositive size, size over 1000, and `index * size` overflow with `400 INVALID_REQUEST`.
-- `responseCount` always equals `items.length`; `totalCount` is the full matching SQL count.
-- Page beyond the end: `200` with empty `items`, `responseCount: 0`, and unchanged `totalCount`.
-- Unknown `eventId`: `404 EVENT_NOT_FOUND`, even if the requested page would otherwise be empty.
-- Both APIs require `READY`; no direct unprepared Kafka reads.
+- `eventId` and `datasetId` are extracted from the original payload.
+- `payload` is the entire original parsed Kafka JSON value.
+- `metadata` contains only the Kafka technical record metadata.
 
-### 9.4 Consistency and lookup
+This API returns a paginated collection, never a single event object.
 
-1. In a consistent SQL snapshot, verify `READY` and retrieve the requested locators and count.
-2. Compare current Kafka beginning/end offsets to those captured during preparation.
-3. Seek to the selected Kafka offsets using short-lived consumers that never commit to Ingestor's group.
-4. Verify every returned locator and required event identifier; do not return incomplete pages.
-5. Recheck topic boundaries before returning. A detected change marks the index `FAILED` and returns `409 INDEX_OUT_OF_DATE`.
-6. A Kafka timeout returns `504 SERVICE_TIMEOUT`.
+If the requested event UUID has no matching SQL rows, return HTTP 404 with `EVENT_NOT_FOUND`.
 
-Tester guarantees no appends, deletions, or mutation during validation. Boundary checks are not cryptographic snapshots. MVP assumes one dataset per topic and identical payloads for repeated `eventId` values. Future sparse indexing or multiple partitions must preserve this REST contract.
+If rows match but the supplied page is beyond the last match, return a successful empty page with the original total count.
 
-## 10. Kafka REST API
+### 8.3 Kafka Metadata
 
-Base path: **`/infragate/api/v1/kafka`**.
+The Kafka-specific properties are directly inside the `metadata` object, without an additional `kafka` wrapper.
 
-### 10.1 Endpoint summary
+**Table T9 — Kafka metadata**
 
-| Method | Path | Purpose | Success |
-|---|---|---|---|
-| `GET` | `/topics/{topic}/details` | Topic metadata and offsets | `200` |
-| `GET` | `/topics/{topic}/empty` | Whether topic has readable records | `200` |
-| `POST` | `/topics/{topic}/reset` | Delete existing readable records and invalidate SQL index | `200` |
-| `POST` | `/topics/{topic}/prepare` | Start asynchronous SQL preparation | `202`, no body |
-| `GET` | `/topics/{topic}/status` | Current preparation status | `200` |
-| `GET` | `/topics/{topic}/events/summary/all?index=0&size=100` | Event IDs with standard paging | `200` |
-| `GET` | `/topics/{topic}/events/details/eventid/{eventId}?index=0&size=10` | Paginated full matching events | `200` |
-
-**Removed from v1:** all cursor GET/POST/PUT/DELETE APIs and cursor-based message navigation.
-
-### 10.2 GET topic details
-
-Request:
-
-```http
-GET /infragate/api/v1/kafka/topics/commerce.events/details
-```
-
-Response:
-
-```json
-{
-  "topic": "commerce.events",
-  "partitionCount": 1,
-  "partitions": [
-    {"partition": 0, "beginningOffset": 1050, "endOffset": 2050}
-  ]
-}
-```
-
-`endOffset` is exclusive. The difference between offsets is **not necessarily the number of readable messages**.
-
-### 10.3 GET topic empty
-
-```http
-GET /infragate/api/v1/kafka/topics/commerce.events/empty
-```
-
-```json
-{"topic": "commerce.events", "empty": false}
-```
-
-### 10.4 POST topic reset
-
-```http
-POST /infragate/api/v1/kafka/topics/commerce.events/reset
-```
-
-Illustrative response:
-
-```json
-{
-  "topic": "commerce.events",
-  "success": true,
-  "empty": true
-}
-```
-
-Reset is synchronous, uses Kafka `deleteRecords`, verifies emptiness, and invalidates the SQL index. A failed or partially completed reset is an error and leaves the topic preparation `FAILED`.
-
-### 10.5 POST topic prepare
-
-```http
-POST /infragate/api/v1/kafka/topics/commerce.events/prepare
-```
-
-Success: **`202 Accepted`**, **no body**. This is an asynchronous job initiation, not a completed preparation response. If any Kafka or MinIO preparation is active: `409 PREPARATION_ALREADY_RUNNING`.
-
-### 10.6 GET topic status
-
-```http
-GET /infragate/api/v1/kafka/topics/commerce.events/status
-```
-
-```json
-{
-  "topic": "commerce.events",
-  "status": "BUILDING",
-  "totalItems": null,
-  "message": "Preparing topic messages."
-}
-```
-
-Valid states: `NOT_PREPARED`, `BUILDING`, `READY`, `FAILED`. The optional `message` field is generic and may explain progress or failure.
-
-### 10.7 GET event summaries
-
-```http
-GET /infragate/api/v1/kafka/topics/commerce.events/events/summary/all?index=0&size=100
-```
-
-Response uses the shared page envelope; `items` contains ID strings only. Duplicates remain visible. See Section 9.1.
-
-### 10.7a GET event details by ID
-
-```http
-GET /infragate/api/v1/kafka/topics/commerce.events/events/details/eventid/event-A?index=0&size=10
-```
-
-Response uses the shared page envelope; `items` contains normalized four-field events with `metadata.kafka`. Multiple records may match. See Section 9.2.
-
-### 10.8 OpenAPI requirements
-
-Document all query parameters, defaults, maximum sizes, HTTP statuses, preparation states, empty-topic behavior, offset boundary semantics, reset effects, and the **no-data-changes-after-prepare** requirement. Make clear that `POST /prepare` returns before indexing finishes and that Tester should poll `GET /status`.
-
-## 11. Error Handling and Validation
-
-### 11.1 Standard error envelope
-
-```json
-{
-  "code": "INDEX_OUT_OF_DATE",
-  "message": "Kafka topic data changed after preparation.",
-  "timestamp": "2026-11-07T23:42:00Z"
-}
-```
-
-Use UTC ISO 8601 timestamps. Never return raw Java exception stacks or broker credentials in API responses.
-
-### 11.2 Error catalog
-
-| HTTP | Code | Meaning |
+| Field | JSON type | Meaning |
 |---|---|---|
-| 400 | `INVALID_REQUEST` | Invalid topic name, page index/size, or unsupported MVP partition configuration |
-| 404 | `EVENT_NOT_FOUND` | No matching indexed event ID |
-| 404 | `TOPIC_NOT_FOUND` | Kafka topic does not exist |
-| 409 | `RESOURCE_NOT_PREPARED` | Topic index absent, `BUILDING`, or `FAILED` |
-| 409 | `PREPARATION_ALREADY_RUNNING` | Kafka or MinIO preparation already active |
-| 409 | `INDEX_OUT_OF_DATE` | Topic boundaries changed or requested Kafka records no longer match SQL |
-| 503 | `SERVICE_UNAVAILABLE` | Broker cannot be reached |
-| 504 | `SERVICE_TIMEOUT` | Kafka operation timed out |
-| 500 | `INTERNAL_ERROR` | Unexpected InfraGate failure |
+| topic | string | Actual Kafka topic |
+| partition | integer | Actual partition number |
+| offset | integer | Actual Kafka record offset |
+| key | string or null | Actual Kafka record key |
+| timestamp | string or null | Actual Kafka record timestamp in ISO-8601 UTC, if available |
+| headers | array | Original Kafka headers in record order |
 
-An empty topic or an empty page is **not** an error. Reset verification failure is an error. If a preparation task fails after its initial `202`, expose `FAILED` and an explanatory status `message` rather than attempting to deliver a later HTTP error for the already-completed request.
+Generator publishes the dataset UUID as its Kafka key. This key is not the event UUID.
 
-### 11.3 Critical consistency failure
+Return the actual record key, decoded as a string for the Generator's string-key contract. Do not fabricate a key from the payload.
 
-A detected change after preparation must mark the topic `FAILED` in PostgreSQL, reject current and subsequent page requests, and cause Tester to fail its test. Do not automatically rebuild or silently retry. A new explicit `POST /prepare` is required to create a new snapshot.
+The Kafka timestamp is technical record metadata, separate from business timestamps in the event payload.
 
-### 11.4 Request and operation validation
+Each header array item contains:
 
-- Validate topic existence and exactly one partition for MVP preparation.
-- Reject invalid paging parameters and integer overflow in `index * size`.
-- Reject reset while a preparation is active.
-- Ensure a `READY` index and its SQL rows are read consistently.
-- Ensure expected message count/offsets match Kafka retrieval.
-- Never use a Kafka consumer group that could alter Ingestor's consumption state.
+- `key`: Header name as a string.
+- `valueBase64`: RFC 4648 Base64-encoded raw header bytes, or null for a null header value.
 
-## 12. Configuration and Timeouts
+An empty byte value uses an empty Base64 string. A null value is distinct from an empty value.
 
-### 12.1 Configuration properties
+Preserve repeated header names and their original ordering.
 
-Illustrative Spring Boot configuration (property names are proposed, not existing implementation guarantees):
+Example:
 
-```yaml
-infragate:
-  kafka:
-    bootstrap-servers: kafka:9092
-    topic: commerce.events
-    reset-timeout-seconds: 30
-    prepare-timeout-seconds: 30
-    read-timeout-seconds: 30
-    default-page-size: 100
-    max-page-size: 1000
-    expected-partitions: 1
-  minio:
-    # Configured independently; see MinIO README v1.
-    prepare-timeout-seconds: 30
-  preparation:
-    max-concurrent: 1
-spring:
-  datasource:
-    url: jdbc:postgresql://infragate-postgres:5432/infragate
-    username: ${INFRAGATE_DB_USER}
-    password: ${INFRAGATE_DB_PASSWORD}
+```json
+[
+  {
+    "key": "source",
+    "valueBase64": "Z2VuZXJhdG9y"
+  },
+  {
+    "key": "source",
+    "valueBase64": "bXZw"
+  },
+  {
+    "key": "empty",
+    "valueBase64": ""
+  },
+  {
+    "key": "optional",
+    "valueBase64": null
+  }
+]
 ```
 
-| Setting | MVP default | Notes |
+An original record without headers has `headers: []`.
+
+Do not assume arbitrary header byte arrays are UTF-8 text. Do not add the header data to the original payload.
+
+### 8.4 Kafka Record Retrieval
+
+Create a short-lived Kafka consumer for an event-details page request.
+
+Assign the required partition directly. Do not subscribe through Ingestor's consumer group.
+
+Disable automatic offset commits. Do not commit consumer offsets.
+
+For each selected SQL locator:
+
+1. Seek to its actual Kafka partition offset.
+2. Poll within the configured request timeout.
+3. Verify the actual topic, partition, and returned offset match the locator.
+4. Parse the original JSON value and verify the required UUIDs.
+5. Verify the Kafka event ID matches the indexed event ID.
+6. Construct the normalized response item using the actual source record and metadata.
+
+If a seek returns a later record, it is not the requested record. Do not substitute it.
+
+If an exact record is missing or mismatched, fail the entire page and invalidate the affected index where possible.
+
+Return response items in SQL position order, regardless of the internal retrieval strategy.
+
+Close the consumer and release its resources when the request succeeds, fails, or times out.
+
+### 8.5 Event Identity
+
+The original event ID and dataset ID are shared commerce event fields.
+
+The Kafka adapter validates that both required identifiers are present and valid UUIDs.
+
+This validation exists to support correct indexing and retrieval. It is not business event validation.
+
+The adapter does not compare a record against a Scenario, expected dataset, expected event sequence, or expected test result.
+
+The topic scope is selected by the caller. No dataset filter is applied in MVP.
+
+### 8.6 Duplicate Events
+
+A Kafka record is identified by its topic, partition, and offset.
+
+An original event ID is a business identity and can occur in multiple Kafka records.
+
+Each actual indexed record receives its own SQL row UUID and position.
+
+Do not impose a unique constraint on the original event ID.
+
+Do not collapse duplicate IDs into a set before returning summary pages.
+
+Event details return all matching records, subject to pagination. The API does not assume only one match.
+
+Tester decides whether duplicate records are acceptable for a particular Scenario. The first clean E2E Test rejects duplicate Kafka records.
+
+### 8.7 Event Ordering
+
+The MVP uses one partition. The ordered series is ascending actual Kafka offset.
+
+The SQL position starts at zero for the current enrichment and increases once per readable record.
+
+A positional gap in Kafka offsets does not create a gap in the SQL position sequence.
+
+For summary pages, order by the indexed position.
+
+For event detail pages, filter by event ID and then order the matching rows by their original indexed positions.
+
+Do not sort by eventId, payload timestamp, or eventSequence.
+
+Tester compares actual Kafka ordering to the Generator's expected logical event sequence.
+
+### 8.8 Pagination
+
+Use the shared pagination envelope from the root README.
+
+**Table T10 — Kafka paging parameters**
+
+| Parameter | Summary default | Details default | Validation |
+|---|---:|---:|---|
+| index | 0 | 0 | Nonnegative zero-based integer |
+| size | 100 | 10 | Integer from 1 to 1000 |
+
+The first position in a page of a matching collection is `index × size`.
+
+Use safe arithmetic for the page start. An invalid value or unsupported numeric range returns `INVALID_REQUEST`.
+
+For KG3A1, the collection is all rows belonging to the selected current enrichment.
+
+For KG3A2, the collection is all rows belonging to the current enrichment with the requested event ID.
+
+The matched collection is ordered by position before paging.
+
+The response has exactly the shared envelope properties: `index`, `size`, `totalCount`, `responseCount`, and `items`.
+
+The `totalCount` is the exact count of the complete matching collection before paging.
+
+The `responseCount` equals the array length. Do not substitute page size or count distinct IDs.
+
+Example valid out-of-range details page:
+
+```json
+{
+  "index": 2,
+  "size": 10,
+  "totalCount": 1,
+  "responseCount": 0,
+  "items": []
+}
+```
+
+A successfully enriched empty topic returns totalCount=0 and an empty summary page.
+
+A details query on an empty topic cannot find a matching event ID and returns HTTP 404.
+
+Do not return an incomplete successful page if a required record cannot be retrieved.
+
+## 9. PostgreSQL Data Model
+
+The Kafka adapter uses two tables in the shared InfraGate database.
+
+Each has an automatically assigned random UUIDv4 primary key named `id`.
+
+The SQL UUIDs are internal row identifiers. They are not original event IDs, dataset IDs, or Task IDs.
+
+### 9.1 kafka_topic_enrichment
+
+One current parent row may exist for a selected Kafka topic.
+
+**Table T11 — kafka_topic_enrichment columns**
+
+| Column | PostgreSQL type | Constraints and meaning |
 |---|---|---|
-| Kafka bootstrap servers | `kafka:9092` | Docker network hostname |
-| Kafka target topic | `commerce.events` (illustrative) | Use actual Generator/Ingestor topic configuration |
-| Reset timeout | 30 s | Complete synchronous reset and verification |
-| Kafka prepare timeout | 30 s | Background task budget; independent of MinIO |
-| Kafka page read timeout | 30 s | Bound Kafka read work |
-| Default page size | 100 | Zero-based paging |
-| Maximum page size | 1000 | REST request validation |
-| Global active prepares | 1 | Shared with MinIO adapter |
-| PostgreSQL | Dedicated InfraGate instance | Kafka/MinIO separate tables |
+| id | UUID | Primary key; random UUID |
+| topic | TEXT | NOT NULL; UNIQUE; Kafka topic name |
+| status | VARCHAR | NOT NULL; one of the approved Kafka enrichment statuses |
+| total_count | BIGINT | Nullable; exact indexed record count when enabled |
+| beginning_offset | BIGINT | Nullable; captured partition-0 beginning offset |
+| end_offset | BIGINT | Nullable; captured partition-0 exclusive ending offset |
+| message | TEXT | Nullable; short status or failure diagnostic |
+| updated_at | TIMESTAMPTZ | NOT NULL; latest status or enrichment update |
+| enriched_at | TIMESTAMPTZ | Nullable; time of successful current enrichment |
 
-A Kafka preparation timeout marks the task `FAILED` and releases the global preparation slot after its worker has actually stopped. Do not release the slot while a timed-out worker can still write SQL rows. Tester may wait and retry status polling independently; Tester's wait settings are not InfraGate preparation timeouts.
+The status determines usability. Do not store another Boolean validity or enable flag in this table.
 
-## 13. Logging and Recovery
+A successfully enriched empty topic has total_count=0.
 
-### 13.1 Logging
+The status query returns null for totalCount when the status is disabled.
 
-Log operation name, topic, request/correlation ID, start/end times, elapsed time, status changes, captured offsets, indexed row counts, page parameters, reset verification, and failure reasons. Do not log event payloads or sensitive configuration by default.
+The message column is a short diagnostic, not an original Kafka message.
 
-### 13.2 Startup recovery
+### 9.2 kafka_event_offset
 
-Before accepting preparation or page requests:
+One child row represents one indexed Kafka record.
 
-1. Check Kafka and MinIO preparation tables for interrupted `BUILDING` states.
-2. Mark interrupted preparations `FAILED` with a restart/interruption message.
-3. Remove incomplete Kafka index rows for those interrupted preparations.
-4. Ensure the global preparation coordinator has no stale active reservation.
-5. Start serving requests only after reconciliation succeeds.
+**Table T12 — kafka_event_offset columns**
 
-A previously `READY` SQL index survives an InfraGate restart, but remains subject to Kafka boundary and record validation on page reads.
+| Column | PostgreSQL type | Constraints and meaning |
+|---|---|---|
+| id | UUID | Primary key; random UUID |
+| topic_enrichment_id | UUID | NOT NULL; foreign key to kafka_topic_enrichment.id |
+| position | BIGINT | NOT NULL; continuous zero-based index position |
+| partition_id | INTEGER | NOT NULL; actual Kafka partition, 0 in MVP |
+| message_offset | BIGINT | NOT NULL; actual Kafka record offset |
+| event_id | UUID | NOT NULL; original event UUID; not unique |
 
-### 13.3 Failed rebuild and reset
+The parent foreign key identifies the topic's current enrichment.
 
-A failed rebuild must not expose old or partially rebuilt rows. A partial Kafka reset invalidates the SQL index and returns an error; Tester fails Setup or validation as appropriate. A successful reset leaves the topic empty and unprepared.
+Do not repeat the topic name or dataset ID in the child rows.
 
-## 14. Development and Deployment
+Do not store the original Kafka value, headers, or record key in the index.
 
-### 14.1 Repository structure (illustrative)
+### 9.3 Entity Relationship Diagram
 
-```text
-commerce-etlav-infra-gateway/
-  pom.xml
-  src/main/java/.../
-    kafka/
-      api/
-      topic/
-      prepare/
-      pagination/
-      persistence/
-    minio/
-      api/
-      prepare/
-      persistence/
-    common/
-      preparation/
-      error/
-      config/
-  src/main/resources/
-    application.yml
-    db/migration/
-  Dockerfile
-  README.md
+**Diagram D3 — Kafka SQL entities**
+
+```mermaid
+erDiagram
+    kafka_topic_enrichment ||--o{ kafka_event_offset : contains
+
+    kafka_topic_enrichment {
+        UUID id PK
+        TEXT topic UK
+        VARCHAR status
+        BIGINT total_count
+        BIGINT beginning_offset
+        BIGINT end_offset
+        TEXT message
+        TIMESTAMPTZ updated_at
+        TIMESTAMPTZ enriched_at
+    }
+
+    kafka_event_offset {
+        UUID id PK
+        UUID topic_enrichment_id FK
+        BIGINT position
+        INTEGER partition_id
+        BIGINT message_offset
+        UUID event_id
+    }
 ```
 
-This is a suggested separation, not a claim about current repository files. Kafka and MinIO may share a global preparation coordinator and common error conventions, but not adapter-specific business logic.
+A parent may have zero children, including after a successful empty-topic enrichment.
 
-### 14.2 Local Docker services
+A child cannot exist without its parent.
 
-Run InfraGate, its PostgreSQL container, Kafka, MinIO, Generator, Ingestor, and Tester in the CommerceETLAV Docker Compose environment. InfraGate must reach Kafka over the internal Docker network. Expose only the required local REST port to Tester. Database schema migrations must complete before InfraGate becomes ready.
+### 9.4 Constraints and Indexes
 
-### 14.3 Suggested test coverage
+The schema must enforce:
 
-- Unit tests: zero-based paging, page bounds, empty topic, offset gaps, state transitions, error mapping.
-- Integration tests: Kafka seek/poll, SQL index creation, page order, reset verification, DB transaction boundaries.
-- Concurrency tests: Kafka prepare versus MinIO prepare, repeated prepare, reset during prepare.
-- Recovery tests: process restart during `BUILDING`, failed scan, timed-out worker cleanup.
-- Consistency tests: append after preparation, beginning offset advance, missing indexed record, partial page read.
-- End-to-end tests: first Tester scenario against local Kafka/PostgreSQL/MinIO.
+- Primary key uniqueness on each table's id column.
+- One current parent per topic, through UNIQUE(topic).
+- The child-to-parent foreign key through topic_enrichment_id.
+- UNIQUE(topic_enrichment_id, position).
+- UNIQUE(topic_enrichment_id, partition_id, message_offset).
 
-## 15. Future Extensions
+The position and offset values are nonnegative. The beginning and exclusive end offsets describe a valid range when populated.
 
-### 15.1 Sparse indexing for large Kafka topics
+The original event_id column is intentionally non-unique.
 
-Store periodic message-offset checkpoints instead of every offset. InfraGate finds the nearest checkpoint, seeks in Kafka, scans forward, discards extra messages, and returns exactly the requested page. Maintain the same REST API and exact count captured during preparation. This can dramatically reduce SQL storage for large test topics while still requiring a full scan during initial preparation.
+Use a non-unique index on (topic_enrichment_id, event_id, position) for ordered matching-event queries.
 
-### 15.2 Multi-partition topics
+The unique position constraint supports ordered summary paging within the parent.
 
-Support multiple partitions only after defining a deterministic global ordering and per-partition snapshot boundaries. Kafka offsets are partition-local; there is no natural global message offset.
+Exact SQL implementation, indexing optimization, batch size, and migration tooling may be selected during coding.
 
-### 15.3 Larger-scale preparation
+### 9.5 Data Ownership
 
-Introduce more scalable indexing, cancellation, progress tracking, and/or durable distributed coordination if large test volumes or multiple InfraGate instances require them. The MVP explicitly avoids these complexities.
+PostgreSQL owns the current enrichment metadata, status, diagnostics, and locator rows.
 
-### 15.4 Stronger snapshot integrity
+Kafka owns the original event values and technical record metadata.
 
-For more hostile or mutable Kafka environments, consider topic identity/epoch checks, payload hashes, or a different validation approach. The MVP assumes Tester controls the event flow and relies on offset boundaries plus requested-record verification.
+The Kafka adapter owns only its own tables, repositories, and infrastructure operations.
 
-### 15.5 Deployment alternatives
+The parent ID does not need to remain stable across completed cleanup and subsequent Build Jobs.
 
-The MVP keeps Kafka and MinIO adapters in **one service** with one PostgreSQL instance. They may be separated later if scaling or operational requirements justify it, while retaining the same public API conventions.
+An explicit rebuild may reuse the parent row or create a new one, subject to the same observable lifecycle and consistent index replacement.
 
-## 16. References
+Successful cleanup deletes the children and then their parent, in that order.
 
-- [CommerceETLAV InfraGate repository](https://github.com/orbartal/commerce-etlav-infra-gateway)
-- [CommerceETLAV Tester repository](https://github.com/orbartal/commerce-etlav-tester)
-- [CommerceETLAV Generator repository](https://github.com/orbartal/commerce-etlav-generator)
-- [CommerceETLAV Ingestor repository](https://github.com/orbartal/commerce-etlav-ingestor)
-- *InfraGate MinIO adapter specification* — companion design document for the MinIO adapter (local design artifact; link when committed).
-- [Apache Kafka Java client documentation](https://kafka.apache.org/documentation/)
-- [Apache Kafka Admin API](https://kafka.apache.org/documentation/#adminapi)
-- [PostgreSQL documentation](https://www.postgresql.org/docs/)
-- [Spring Boot documentation](https://docs.spring.io/spring-boot/)
+Preserve incomplete rows on job failure unless a subsequent explicit new Build or Clean Job intentionally replaces or deletes them.
 
-## 17. Tester Integration — First MVP Test
+The index and its status must form a consistent SQL observation. Use appropriate transaction boundaries for related updates and reads.
 
-**Authority:** The Tester repository README owns the exact first-test workflow. This section summarizes Kafka-specific integration only.
+There is no durable history of all previous enrichment attempts in the MVP.
 
-### 17.1 Scenario objective
+## 10. Build Job
 
-Verify that a Generator scenario produces the expected Kafka messages and that Ingestor persists corresponding JSON envelopes to MinIO. Tester coordinates the entire test; InfraGate provides infrastructure reads, cleanup, and preparation APIs.
+A Build Job creates the complete Kafka offset index for a topic.
 
-### 17.2 Preconditions
+The worker owns the operation from its first status update until its terminal outcome. It never waits for a Tester polling request.
 
-- Tester is the only InfraGate API client.
-- One Tester task executes at a time.
-- Generator exposes scenario details, including a fixed `datasetId`.
-- Kafka and MinIO are running and reachable; InfraGate PostgreSQL is healthy.
-- Kafka retention preserves records throughout the test.
-- No Kafka or MinIO preparation is already active.
+### 10.1 Execution Sequence
 
-### 17.3 Setup
+**Diagram D4 — Asynchronous Build Job**
 
-1. Tester obtains Generator scenario details and its `datasetId`.
-2. Disable Ingestor processing; ensure Generator is not producing events.
-3. Clean the test dataset in MinIO through InfraGate MinIO `DELETE /buckets/{bucket}/datasets/{datasetId}`.
-4. Reset the Kafka topic through InfraGate Kafka `POST /topics/{topic}/reset`.
-5. Verify Kafka is empty and the MinIO dataset has no objects.
-6. Re-enable Ingestor for the scenario.
+```mermaid
+sequenceDiagram
+    participant T as Tester
+    participant H as InfraGate HTTP handler
+    participant W as Shared worker
+    participant DB as PostgreSQL
+    participant K as Kafka
 
-MinIO deletion and Kafka reset are **separate operations**. Their failures cause Setup to fail. The Kafka reset does not recreate the topic or reset offsets to zero.
+    T->>H: KG2A1 - POST prepare
+    H->>W: Admit and submit Build Job
+    H-->>T: HTTP 202 Accepted
+    par Build Job
+        W->>DB: Set ENRICHING; invalidate previous index
+        W->>K: Inspect partition and capture boundaries
+        W->>K: Read bounded record range
+        loop Each batch
+            W->>DB: Insert event offset rows
+        end
+        W->>K: Verify current boundaries
+        alt Complete and consistent
+            W->>DB: Commit READY and exact count
+        else Failure or timeout
+            W->>DB: Record FAILED, retain partial rows
+        end
+    and Separate polling Step
+        loop Wait for terminal status
+            T->>H: KG2A2 - GET status
+            H->>DB: Read persisted status
+            H-->>T: Current status
+        end
+    end
+```
 
-### 17.4 Execute and validate
+The diagram shows logical responsibilities, not a promise that the HTTP response precedes the worker's first action.
 
-1. Tester triggers the Generator scenario using Generator's API.
-2. Tester waits asynchronously for the expected processing window (initial scenario allows up to approximately five minutes), with its own retry/timeout logic.
-3. Tester disables **both Generator and Ingestor**, establishing the point after which no new Kafka or MinIO data should appear.
-4. Tester calls Kafka `POST /prepare`, receives `202`, and polls Kafka `GET /status` until `READY` or `FAILED`.
-5. Tester reads Kafka event pages using `index` and `size`, validating count, metadata, and event payloads.
-6. Tester calls MinIO `POST /prepare` **after Kafka preparation has finished** (global limit one), then polls MinIO `GET /status`.
-7. Tester pages through MinIO event IDs, retrieves full JSON envelopes as required, and compares corresponding `eventId`/`datasetId` and original event fields with Kafka results.
-8. Any detected Kafka data change, missing message, inconsistent MinIO object, or failed preparation fails the Tester task.
+The worker executes the following operations in order:
 
-The order of Kafka and MinIO preparation can be reversed, but **never run them concurrently** in MVP. Tester does not block an InfraGate HTTP request for the duration of preparation; it polls status using its own non-blocking wait/retry framework.
+1. Create or update the topic enrichment row with status ENRICHING.
+2. Replace the previous index rows for this topic. Clear the previous count and successful-enrichment timestamp.
+3. Inspect the Kafka topic and verify that it has exactly one partition.
+4. Capture the beginning and exclusive end offsets for partition 0.
+5. Persist these captured boundaries and scan the bounded record range.
+6. Insert one SQL locator for every readable record, in ascending offset order.
+7. Verify successful completion of the bounded scan and verify the current Kafka boundaries.
+8. Verify the exact number of indexed rows and their continuous positions.
+9. Persist the final count, captured offsets, enriched_at, updated_at, and status READY in one SQL transaction.
 
-### 17.5 Tester API call summary
+The initial ENRICHING status and invalidation of previous results must be committed before exposing any replacement data.
 
-| Phase | Service | API | Expected result |
-|---|---|---|---|
-| Setup | Generator | `GET /api/v1/scenarios/{scenarioId}` | Scenario details and fixed `datasetId` |
-| Setup | InfraGate MinIO | `DELETE /buckets/{bucket}/datasets/{datasetId}` | Dataset removed, verified empty |
-| Setup | InfraGate Kafka | `POST /topics/{topic}/reset` | Topic empty, SQL index invalidated |
-| Setup | InfraGate Kafka | `GET /topics/{topic}/empty` | `empty=true` |
-| Execute | Generator | Scenario trigger API | Event generation started |
-| Validate | InfraGate Kafka | `POST /topics/{topic}/prepare` | `202 Accepted` |
-| Validate | InfraGate Kafka | `GET /topics/{topic}/status` | Eventually `READY` |
-| Validate | InfraGate Kafka | `GET /topics/{topic}/events/summary/all?index=0&size=100` | Event IDs, paged |
-| Validate | InfraGate Kafka | `GET /topics/{topic}/events/details/eventid/{eventId}?index=0&size=10` | Matching full events, paged |
-| Validate | InfraGate MinIO | `POST /buckets/{bucket}/datasets/{datasetId}/prepare` | `202 Accepted` |
-| Validate | InfraGate MinIO | `GET /buckets/{bucket}/datasets/{datasetId}/status` | Eventually `READY` |
-| Validate | InfraGate MinIO | `GET /buckets/{bucket}/datasets/{datasetId}/events/summary/all?index=0&size=100` | Event IDs, paged |
-| Validate | InfraGate MinIO | `GET /buckets/{bucket}/datasets/{datasetId}/events/details/eventid/{eventId}?index=0&size=10` | Normalized paginated event details |
+A failure terminates the Build Job. The worker records FAILED and a diagnostic if PostgreSQL remains usable.
 
-InfraGate paths in this table omit their respective `/infragate/api/v1/kafka` and `/infragate/api/v1/minio` prefixes for readability. Generator's exact trigger endpoint is owned by Generator and should be taken from its current API specification.
+The status becomes READY only after the entire operation succeeds.
 
-### 17.6 Teardown and reports
+### 10.2 Index Construction
 
-Tester performs best-effort teardown: disable Ingestor and ensure Generator is stopped, preserving Kafka messages, MinIO objects, and logs for debugging. **Do not automatically delete test data at the end of the test.** The next task's Setup cleans the previous dataset/topic data. Tester generates its final report after teardown and persists the final task status/report atomically according to Tester's own design.
+Create a dedicated Kafka consumer and assign partition 0 directly.
 
-### 17.7 End-to-end sequence diagram
+Disable automatic commits. Do not join or change the Ingestor consumer group's offsets.
+
+Seek to the captured beginning offset. Process the readable records before the captured exclusive end offset.
+
+The captured range is a bound for the scan, not a requirement to receive a record at every numeric offset.
+
+For each record:
+
+- Verify its topic, partition, and offset.
+- Parse its value as a JSON object.
+- Validate the presence and UUID format of eventId and datasetId.
+- Allocate an internal random UUID for the child row.
+- Record the next zero-based position, partition, actual offset, and original event ID.
+
+The first readable record receives position 0, irrespective of its actual Kafka offset.
+
+The next readable record receives the next position. Duplicate event IDs are indexed as independent records.
+
+Use bounded batches to persist SQL rows. Do not store full payloads.
+
+An empty poll alone does not establish that the captured range is complete.
+
+Complete the scan only when the consumer has reached the captured exclusive end boundary.
+
+Do not scan or index appended records beyond that boundary.
+
+Close the consumer after completion or failure. The overall job timeout bounds the scan and its SQL operations.
+
+### 10.3 Rebuild Behavior
+
+A Build Job is always explicit. An existing READY enrichment does not make a new Build request an automatic no-op.
+
+The worker first disables the previous enrichment by setting ENRICHING.
+
+Remove the old child rows before inserting the new index rows.
+
+A new Build Job may also replace previously retained partial rows after a FAILED operation.
+
+The parent row UUID can be reused or replaced. Its persistence strategy is an implementation detail.
+
+Do not expose the previous READY results while rebuilding.
+
+If the new Build fails, keep its incomplete index rows for investigation. Do not restore the previous index as a fallback.
+
+There is no retained index history or automatic retry in the MVP.
+
+### 10.4 Empty Topic
+
+An existing Kafka topic with equal beginning and end offsets is a valid Build Job input.
+
+The worker completes the bounded empty scan without adding any child rows.
+
+Persist READY, total_count=0, and the captured offset boundaries.
+
+KG3A1 returns a valid empty summary page.
+
+KG3A2 returns EVENT_NOT_FOUND for any requested event UUID.
+
+An empty topic and a missing Kafka topic are different: the missing topic cannot be enriched.
+
+### 10.5 Data Consistency
+
+The Test must establish a stable source before enrichment and preserve it during event validation.
+
+InfraGate compares the captured beginning and end offsets with the current offsets before declaring the Build complete.
+
+An observed change in the partition collection or offset boundaries fails the Build Job.
+
+The index count is derived from the records actually indexed. It is not calculated by subtracting Kafka offsets.
+
+The SQL count, parent state, and positions must agree before READY is committed.
+
+A successful Build does not certify the expected dataset, event order, or business event content.
+
+Kafka and PostgreSQL do not share a distributed transaction. Observable checks cannot guarantee a transactional source snapshot.
+
+## 11. Clean Job
+
+A Clean Job deletes readable Kafka records and removes their associated enrichment data.
+
+It operates on one selected topic and does not reset Ingestor's consumer settings.
+
+### 11.1 Execution Sequence
+
+**Diagram D5 — Asynchronous Clean Job**
+
+```mermaid
+sequenceDiagram
+    participant T as Tester
+    participant H as InfraGate HTTP handler
+    participant W as Shared worker
+    participant DB as PostgreSQL
+    participant K as Kafka
+
+    T->>H: KG1A3 - DELETE events
+    H->>W: Admit and submit Clean Job
+    H-->>T: HTTP 202 Accepted
+    par Clean Job
+        W->>DB: Create or update status DELETING
+        W->>K: Read current partition boundaries
+        W->>K: Delete records up to exclusive end offsets
+        W->>K: Verify all partitions are empty
+        alt Kafka cleanup successful
+            W->>DB: Delete kafka_event_offset rows
+            W->>DB: Delete kafka_topic_enrichment row
+        else Kafka cleanup failed
+            W->>DB: Record FAILED, retain remaining SQL data
+        end
+    and Separate polling Step
+        loop Wait for completion
+            T->>H: KG2A2 - GET status
+            H-->>T: Current status
+        end
+        T->>H: KG1A2 - GET empty
+        H->>K: Inspect current boundaries
+        H-->>T: Emptiness result
+    end
+```
+
+The approved cleanup order is:
+
+1. Persist status DELETING. Create the parent row if it does not exist.
+2. Delete the Kafka records and verify the topic is empty.
+3. Delete the matching child rows from kafka_event_offset.
+4. Delete the parent row from kafka_topic_enrichment.
+
+A successful operation leaves no current enrichment row. KG2A2 therefore reports NOT_ENRICHED for the existing topic.
+
+The worker releases its execution slot only after cleanup completion or failure.
+
+### 11.2 Kafka Cleanup
+
+Use the Kafka AdminClient record-deletion operation, not topic deletion and recreation.
+
+Read the actual current exclusive end offset for every partition in the selected topic.
+
+Request deletion of the records before those end offsets.
+
+Wait for the broker's deletion operation to complete within the job timeout.
+
+Verify that every current partition satisfies the conservative emptiness rule in Section 6.2.
+
+The beginning and end offsets do not need to be zero after the deletion.
+
+The operation does not require the SQL event locators to identify the Kafka records to delete.
+
+Do not modify unrelated topics, topic configuration, or consumer group offsets.
+
+Tester ensures that relevant publishers and consumers are quiescent before issuing cleanup.
+
+Unexpected new records or failure to verify emptiness fails the cleanup.
+
+### 11.3 SQL Cleanup
+
+Do not delete the SQL index rows before Kafka cleanup has succeeded and emptiness has been verified.
+
+Keep the parent row in DELETING during the Kafka operation. It identifies an interrupted cleanup after a restart.
+
+Once Kafka cleanup succeeds, remove the child rows followed by the parent row.
+
+The final SQL deletions can use one transaction to preserve referential integrity.
+
+Do not delete any data owned by another topic or adapter.
+
+If Kafka cleanup fails, retain the associated SQL data and mark the parent FAILED if possible.
+
+If final SQL cleanup fails, preserve the remaining data. Do not reconstruct deleted Kafka records or pretend that cleanup succeeded.
+
+If a reliable failure outcome cannot be persisted, set global valid=false.
+
+### 11.4 Cleanup Verification
+
+The successful worker result is an empty Kafka topic with no remaining associated enrichment row or child rows.
+
+The original HTTP 202 is not confirmation that this result has been achieved.
+
+Tester performs status polling in a separate TaskStep.
+
+After the expected status is NOT_ENRICHED, Tester separately calls KG1A2 and requires empty=true.
+
+NOT_ENRICHED alone does not establish that a topic is empty. A topic can have records without any enrichment.
+
+The persisted status can briefly show its previous value before the worker begins. This is an accepted MVP limitation.
+
+No continuous monitoring, status reservation, or durable job identifier is introduced to eliminate this timing window.
+
+A failed verification fails the Test. Manual investigation or an explicit later cleanup is required.
+
+## 12. Error Handling and Validation
+
+Use the shared InfraGate REST error contract. Do not add a Kafka-specific error envelope.
+
+### 12.1 Request Validation
+
+Apply the following checks where relevant:
+
+- Validate the topic path parameter and the configured permitted resource scope.
+- Validate eventId as a UUID for KG3A2.
+- Validate index, size, and page arithmetic for event retrieval.
+- Reject operational requests when the global validity flag is false.
+- Reject job admission when another job is active.
+- Require an enabled, consistent enrichment for event retrieval.
+
+Job admission performs only fast local checks. Infrastructure checks requiring blocking I/O belong to the worker.
+
+For example, a valid topic name does not establish that the topic exists in Kafka.
+
+A missing topic or unsupported partition count discovered by the worker is an asynchronous job failure.
+
+Synchronous inspection and retrieval APIs perform the required infrastructure checks within their own timeouts.
+
+### 12.2 HTTP Errors
+
+**Table T13 — Kafka REST errors**
+
+| HTTP | errorCode | Condition |
+|---:|---|---|
+| 400 | INVALID_REQUEST | Invalid path, UUID, pagination parameter, or resource scope |
+| 404 | TOPIC_NOT_FOUND | Selected topic does not exist during a synchronous query |
+| 404 | EVENT_NOT_FOUND | Enabled enrichment contains no match for the requested eventId |
+| 409 | ENRICHMENT_NOT_READY | Index is absent, disabled, or observably inconsistent |
+| 409 | OPERATION_CONFLICT | Another job is active when a new job is requested |
+| 500 | INTERNAL_ERROR | Unexpected dependency or application failure, including global invalidity |
+| 500 | OPERATION_TIMEOUT | Synchronous operation exceeds its REST timeout |
+
+Example error:
+
+```json
+{
+  "errorCode": "ENRICHMENT_NOT_READY",
+  "message": "Kafka enrichment for the requested topic is not ready."
+}
+```
+
+The message provides concise diagnostic context without exposing an exception stack trace.
+
+A synchronous operation that fails returns an error, not an apparently successful partial response.
+
+An admitted asynchronous job cannot change the original HTTP 202 into a later HTTP error.
+
+A successful status query returns HTTP 200 even when the persisted job status is FAILED.
+
+If the status query itself cannot be completed, it returns the appropriate REST error instead.
+
+### 12.3 Invalid Events
+
+A Build Job fails immediately when a readable Kafka record cannot support a valid index entry.
+
+Examples include a null value, malformed JSON, a non-object JSON value, or a missing or invalid required UUID.
+
+Do not skip the invalid record and continue building an apparently complete index.
+
+Do not silently count it as an indexed event.
+
+Keep already committed partial index rows for investigation.
+
+Log the actual record position and diagnostic without exposing arbitrary payload content.
+
+A selected detail record that cannot be parsed or verified fails the entire response.
+
+Validation remains technical. Tester owns all assertions about the expected event fields and dataset.
+
+### 12.4 Partial Failures
+
+**Table T14 — Partial failures and required outcomes**
+
+| Failure | Expected outcome |
+|---|---|
+| Build fails during the Kafka scan | Stop; retain committed rows; record FAILED |
+| Build SQL write fails | Stop; retain committed rows; record FAILED if possible |
+| Build or Clean times out | Stop; record FAILED if possible; retain evidence |
+| Kafka cleanup fails | Keep SQL rows; record FAILED if possible |
+| SQL cleanup fails after Kafka deletion | Preserve remaining SQL data; record FAILED if possible |
+| Reliable failure state cannot be persisted | Set global valid=false; retain service for investigation |
+
+Do not delete partial data as a general failure-handling action.
+
+Do not automatically retry, resume unfinished operations, or restart InfraGate after a failure.
+
+An explicitly requested future Build or Clean Job may replace retained data while InfraGate remains valid.
+
+Ordinary read failures and request timeouts do not themselves prove an index is inconsistent.
+
+An observed missing or mismatched indexed record does establish an unusable index.
+
+### 12.5 Unexpected Kafka Changes
+
+Check the selected enrichment's captured partition and offset boundaries against the current topic when serving KG3 requests.
+
+Perform the checks before and after page selection and record retrieval.
+
+For KG3A1, the result IDs still come from SQL. Boundary checking does not require a full payload scan.
+
+For KG3A2, verify that every retrieved record matches its indexed location and original event ID.
+
+An observed source mismatch makes the affected enrichment unusable.
+
+Record FAILED with a diagnostic when possible, and reject the retrieval with ENRICHMENT_NOT_READY.
+
+Do not silently rebuild the index or return uncertain results.
+
+If the service cannot persist a reliable invalidation outcome, set global valid=false.
+
+Offset boundaries and exact-record checks cannot detect every possible source mutation.
+
+Tester remains responsible for preventing writes, cleanup, and retention changes during enrichment and validation.
+
+### 12.6 Global Validity
+
+The shared in-memory InfraGate validity flag is independent of Kafka enrichment status.
+
+Initialize valid=false before startup checks. Only a successful initialization sets it to true.
+
+A normal job failure does not make InfraGate globally invalid if the failure is recorded consistently.
+
+An unrecoverable SQL or internal state inconsistency sets valid=false.
+
+From that point onward, reject operational Kafka requests and do not admit or start new jobs.
+
+The same global validity gate applies to other adapters.
+
+General health and state diagnostics remain accessible while invalid.
+
+The service may still be running and respond to health checks, even though it cannot safely handle operational requests.
+
+There is no validity update or recovery API in MVP. Only a successful manual restart can restore valid=true.
+
+## 13. Configuration and Timeouts
+
+Kafka settings are static application configuration supplied through Spring Boot properties and the deployment environment.
+
+They are not mutable runtime settings or an additional REST API.
+
+The root README defines shared InfraGate configuration and deployment requirements.
+
+### 13.1 Kafka Configuration
+
+**Table T15 — Adapter configuration requirements**
+
+| Configuration | MVP requirement |
+|---|---|
+| Bootstrap servers | Kafka endpoints supplied by the deployment |
+| Test topic scope | Configured permitted test resources |
+| Expected partition count | 1 for enrichment |
+| Consumer assignment | Explicit assignment to the required partition |
+| Automatic offset commit | Disabled |
+| Source retention | Long enough to preserve records for the complete Test |
+| SQL insert batch size | Implementation choice; bounded batches |
+| Client timeouts | Bounded by the relevant REST or job timeout |
+
+The Manager repository defines the actual Docker service names, network addresses, topic initialization, and deployment environment.
+
+Do not hard-code a broker hostname into Java code.
+
+Use the original Generator's string key and JSON value contracts when decoding records.
+
+The client configuration must not change the Ingestor consumer group.
+
+### 13.2 SQL Configuration
+
+Both adapters use the shared InfraGate PostgreSQL instance.
+
+Kafka tables are distinct from MinIO tables.
+
+The application must create or migrate its SQL schema before operational requests are enabled.
+
+The SQL connection configuration comes from the deployment environment. Do not publish credentials in this document or application logs.
+
+Use transactions for related status and index updates.
+
+The startup process verifies the required schema and database access.
+
+### 13.3 Execution Timeouts
+
+**Table T16 — Timeout and concurrency defaults**
+
+| Setting | Default | Scope |
+|---|---:|---|
+| REST operation timeout | 20 seconds | One synchronous API operation |
+| Background job timeout | 300 seconds | One Build or Clean Job |
+| Global concurrent jobs | 1 | All InfraGate adapters combined |
+
+The two timeouts are configurable and independent.
+
+The REST timeout applies to the complete synchronous request, including SQL and Kafka operations.
+
+The asynchronous admission endpoints return promptly. They do not wait for the background job or consume its time budget.
+
+The job timeout starts when the worker begins executing the job.
+
+All operations inside the job must respect its remaining time budget.
+
+When a timeout occurs, stop processing and close or cancel the active client operations where supported.
+
+Record a failed job result if persistence remains available.
+
+Do not release the worker slot while timed-out work can continue modifying the source or SQL state.
+
+Tester has its own TaskStep and polling timeout configuration. It is not part of InfraGate configuration.
+
+A Tester timeout does not cancel an InfraGate job.
+
+## 14. Logging and Recovery
+
+### 14.1 Logging
+
+Use structured application logs for operational events and failures.
+
+Include the relevant context when available:
+
+- API ID, selected topic, requested event ID, and page parameters.
+- Job type, start and finish times, duration, and terminal result.
+- Status transitions and the captured Kafka offset boundaries.
+- Indexed record counts and progress of long scans.
+- Actual partition and offset of a malformed or mismatched record.
+- Cleanup progress, verification results, and failed infrastructure calls.
+- Global validity changes and startup recovery results.
+- Exception details needed for investigation.
+
+The persisted message is a short diagnostic. Detailed exceptions belong in application logs.
+
+Do not log complete event payloads, arbitrary Kafka headers, or database credentials by default.
+
+### 14.2 Startup Recovery
+
+InfraGate initially runs with valid=false. No operational Kafka request can proceed during initialization.
+
+The shared startup process performs basic checks of the configured infrastructure and the SQL schema.
+
+Inspect the persisted Kafka enrichment rows for interrupted Build and Clean Jobs.
+
+No background worker from the previous application process survives a restart.
+
+Convert any persisted ENRICHING or DELETING row to FAILED with an interruption diagnostic.
+
+Perform these recovery updates before enabling operational requests.
+
+Preserve the existing SQL rows and source data for manual investigation.
+
+Previously completed READY rows may remain in PostgreSQL. Their usability still depends on the consistency checks for each retrieval.
+
+Do not resume interrupted jobs or start automatic cleanup.
+
+When all required startup checks and reconciliation complete successfully, set valid=true.
+
+If startup checks or recovery cannot establish a reliable state, remain invalid.
+
+Keep diagnostic access available rather than automatically restarting the service.
+
+### 14.3 Interrupted Build Job
+
+A persisted ENRICHING status after a process crash indicates a Build Job that did not record a complete outcome.
+
+Do not assume that the partial index is complete, even if its row count appears plausible.
+
+Mark the enrichment FAILED and record an interruption message.
+
+Retain its existing child rows.
+
+A later explicit Build Job can replace the partial index. An explicit Clean Job can delete the source data and associated index.
+
+### 14.4 Interrupted Clean Job
+
+A persisted DELETING status after a process crash indicates an interrupted cleanup.
+
+Some or all Kafka records may already have been deleted.
+
+The parent row remains available until its final removal during successful cleanup.
+
+Do not infer cleanup success from the remaining SQL rows or automatically continue an interrupted operation.
+
+Mark the retained parent FAILED and preserve the remaining rows.
+
+If no parent remains, the status query reports NOT_ENRICHED for the existing topic.
+
+The user must separately verify actual Kafka emptiness before relying on cleanup completion.
+
+### 14.5 Manual Investigation and Recovery
+
+The MVP uses manual intervention rather than automatic recovery workflows.
+
+A human can investigate logs, inspect the selected Kafka topic, and inspect the retained SQL data.
+
+When InfraGate is valid, use the existing inspection, status, and explicit cleanup or rebuild APIs as appropriate.
+
+When InfraGate is invalid, only diagnostics are available. Investigate and repair the underlying infrastructure or SQL inconsistency.
+
+A subsequent successful application restart is required to restore global validity.
+
+Do not modify global validity through a REST endpoint.
+
+Do not manually mark SQL enrichment READY as a substitute for a successfully completed Build Job.
+
+Tester separately controls review of failed or interrupted Tasks before allowing a new Test.
+
+The InfraGate validity flag does not modify Tester task status or review flags.
+
+## 15. Tester Integration
+
+The [Tester README](https://github.com/orbartal/commerce-etlav-tester) owns the complete first E2E Test execution plan.
+
+This section specifies the Kafka-related interactions and the required outcomes.
+
+It does not define new MinIO operations. Those are pending the MinIO adapter review.
+
+### 15.1 Scenario Objective
+
+The first Test validates the event pipeline from Generator through Kafka and Ingestor to MinIO.
+
+Tester compares the expected events obtained from Generator with the actual Kafka and MinIO event series.
+
+Tester uses InfraGate as its adapter for Kafka and MinIO. Tester never uses their native clients directly.
+
+InfraGate provides actual data and technical metadata; Tester determines the result of the Test.
+
+### 15.2 Preconditions
+
+Before the Kafka portion of a Test:
+
+- The configured Kafka topic exists and supports MVP enrichment through one partition.
+- The relevant microservices are available and operational.
+- InfraGate global validity is true.
+- No conflicting InfraGate job is active.
+- Tester is permitted to create the new Task.
+- Generator and Ingestor can be controlled through their existing REST APIs.
+
+Tester can use the General diagnostic APIs defined in the root README.
+
+The health endpoint and the validity state answer different questions.
+
+A running service is not necessarily ready to perform operational Kafka requests.
+
+### 15.3 Setup Phase
+
+Establish quiescence before cleaning the selected Kafka topic.
+
+Disable publication and consumption through the respective microservices' settings APIs.
+
+Let currently active event actions finish and use the corresponding state queries to establish inactivity.
+
+Record the attempted Kafka cleanup before submitting KG1A3. Require HTTP 202.
+
+A separate TaskStep polls KG2A2 once per invocation, subject to Test failure and timeout policies.
+
+- DELETING: Repeat using the delayed-repeat mechanism.
+- NOT_ENRICHED: Complete the cleanup polling Step.
+- FAILED: Fail the Step and retain the diagnostic.
+- Unexpected status, request error, or exhausted polling budget: Fail the Step.
+
+The added polling Step must be reflected in the Tester README. The Clean Job admission Step does not wait for completion.
+
+After the completion status, verify empty=true through KG1A2.
+
+Continue the remaining Setup actions only after successful Kafka cleanup and verification.
+
+The MinIO setup and cleanup sequence remains subject to its separate adapter specification.
+
+Enable the participating services according to the Test's execution plan.
+
+### 15.4 Scenario Phase
+
+The Generator publishes the Scenario's events, using the Test's dataset identity.
+
+Ingestor processes the published events and stores them in MinIO.
+
+Tester establishes that the expected processing has finished.
+
+Stop further publication and consumption and wait until active event processing finishes.
+
+Ensure that the source remains stable during Kafka enrichment and validation.
+
+Record the attempted Build before submitting KG2A1. Require HTTP 202.
+
+A separate TaskStep polls KG2A2 once per invocation. Repeat while ENRICHING and succeed on READY.
+
+FAILED, an unexpected status, an API error, or an exhausted polling budget fails the Step.
+
+Require the expected successful enrichment and retrieve its exact total count.
+
+Use KG3A1 to read the complete ordered Kafka event ID series through pagination.
+
+For the clean first Test, compare the count and event ordering with the Generator's expected event series.
+
+Duplicate IDs or missing expected records fail the first Test.
+
+Use KG3A2 to retrieve the details for each selected event UUID.
+
+For this Scenario, expect exactly one matching Kafka record per expected event UUID.
+
+Compare the approved MVP fields:
+
+- eventId
+- datasetId
+- eventSequence
+- eventType
+- retailClientId
+
+Kafka ordering is based on actual offsets. Generator ordering is based on eventSequence.
+
+The Test, not InfraGate, compares the logical event sequences.
+
+The eventual MinIO comparison is specified after the MinIO design review.
+
+Tester can write all observed Ingestor counters into the report without imposing unnecessary equality assertions on every counter.
+
+Stop Scenario validation at the first discrepancy in the MVP.
+
+### 15.5 Teardown Phase
+
+Follow the Test's defined Teardown Steps and execution policies.
+
+Ensure that further publication and consumption are disabled.
+
+If the Test attempted a Kafka Build or Clean Job, check whether that operation is still running.
+
+This includes an attempted admission whose HTTP response was lost or timed out.
+
+If neither command was attempted, the existing Teardown Step can finish without a Kafka API call.
+
+ENRICHING and DELETING indicate active work. Poll KG2A2 if required, subject to the TaskStep limits.
+
+Treat an unexpected job failure or timeout as a Test failure.
+
+Preserve failure evidence and do not automatically clean failed data merely to make the system appear ready.
+
+Complete the Task report and apply the manual review policy when the Test fails.
+
+InfraGate does not update the Tester Task or Report tables.
+
+### 15.6 API Call Summary
+
+**Table T17 — Kafka-related Test interactions**
+
+| Phase | API | Required successful outcome |
+|---|---|---|
+| Setup | GG1A1 | Service health check |
+| Setup | GG1A2 | Global valid=true |
+| Setup or investigation | KG1A1 | Actual Kafka partition offsets if needed |
+| Setup | KG1A3 | Clean Job accepted (HTTP 202) |
+| Setup | KG2A2 | Separate polling until NOT_ENRICHED |
+| Setup | KG1A2 | Topic emptiness confirmed |
+| Scenario | KG2A1 | Build Job accepted (HTTP 202) |
+| Scenario | KG2A2 | Separate polling until READY |
+| Scenario | KG3A1 | Expected count and ordered event IDs |
+| Scenario | KG3A2 | Actual records and selected payload fields |
+| Teardown | KG2A2 | No relevant job remains active, if one was attempted |
+
+The table gives the Kafka-related ordering and purpose. It does not duplicate the complete Tester TaskStep list.
+
+KG1A1 provides direct offset diagnostics. It is not mandatory for every successful Test.
+
+The complete list and numbering of Test Steps must be synchronized in Tester after the adapter review.
+
+The current Kafka-only follow-up inserts one Setup Step:
+
+- Step 12: Submit Kafka cleanup through KG1A3.
+- Step 13: Poll KG2A2 for cleanup completion.
+- Step 14: Verify Kafka emptiness through KG1A2.
+
+The previous 39-Step Test therefore has 40 provisional Steps.
+
+Extend the existing Teardown check to both job types. Do not add a second Teardown Step merely for cleanup.
+
+The final Step count and phase boundaries depend on the later MinIO review.
+
+### 15.7 E2E Sequence Diagram
+
+**Diagram D6 — Kafka portion of the first E2E Test**
 
 ```mermaid
 sequenceDiagram
     participant T as Tester
     participant G as Generator
     participant I as Ingestor
-    participant IG as InfraGate
+    participant F as InfraGate
     participant K as Kafka
-    participant M as MinIO
-    participant DB as InfraGate PostgreSQL
-    T->>G: Get scenario details (datasetId)
-    T->>I: Disable processing
-    T->>IG: DELETE MinIO dataset
-    IG->>M: Delete dataset objects and verify empty
-    IG-->>T: Dataset deletion result
-    T->>IG: POST Kafka topic reset
-    IG->>K: deleteRecords and verify empty
-    IG->>DB: Invalidate Kafka index
-    IG-->>T: Reset success
-    T->>I: Enable processing
-    T->>G: Trigger scenario
-    G->>K: Publish events
-    K-->>I: Consume events
-    I->>M: Persist event envelopes
-    T->>T: Non-blocking wait/retry for processing
-    T->>G: Stop generation
-    T->>I: Disable processing
-    T->>IG: POST Kafka prepare
-    IG-->>T: 202 Accepted
-    IG->>K: Scan topic offsets/messages
-    IG->>DB: Build Kafka message index
-    T->>IG: GET Kafka status (poll)
-    IG-->>T: READY / totalItems
-    T->>IG: GET Kafka summaries and details (pages)
-    IG->>DB: Lookup page offsets
-    IG->>K: seek and read full messages
-    IG-->>T: Page of event IDs / normalized details
-    T->>IG: POST MinIO prepare
-    IG-->>T: 202 Accepted
-    IG->>M: List dataset object keys
-    IG->>DB: Build MinIO event index
-    T->>IG: GET MinIO status (poll)
-    IG-->>T: READY / totalItems
-    T->>IG: GET MinIO event summaries and details
-    IG->>DB: Lookup event IDs
-    IG-->>T: Page of event IDs
-    T->>IG: GET MinIO paged event details by ID
-    IG->>M: Get original JSON envelope
-    IG-->>T: Full event JSON
-    T->>T: Compare Kafka and MinIO data; finalize report
+
+    Note over T,K: Setup - establish quiescence
+    T->>G: Disable publication
+    T->>I: Disable consumption
+    T->>G: Check publication state
+    T->>I: Check current event state
+    T->>F: GG1A1 and GG1A2 - readiness
+    T->>F: KG1A3 - submit Clean Job
+    F-->>T: 202 Accepted
+    F->>K: Delete records asynchronously
+    loop Separate cleanup polling Step
+        T->>F: KG2A2 - GET status
+        F-->>T: Cleanup status
+    end
+    T->>F: KG1A2 - GET empty
+    F-->>T: empty=true
+    Note over T,F: Remaining Setup, including MinIO, follows the Test plan
+    T->>G: Enable publication
+    T->>I: Enable consumption
+    Note over T,K: Scenario - publish and process events
+    T->>G: Publish selected Scenario
+    G->>K: Publish original events
+    K-->>I: Consume original events
+    Note over I: Store processed events in MinIO
+    Note over T,I: Wait for publication and processing completion
+    T->>G: Disable publication
+    T->>I: Disable consumption
+    T->>G: Check publication state
+    T->>I: Check current event state
+    T->>F: KG2A1 - submit Build Job
+    F-->>T: 202 Accepted
+    K-->>F: Scan actual records asynchronously
+    loop Separate enrichment polling Step
+        T->>F: KG2A2 - GET status
+        F-->>T: Enrichment status
+    end
+    loop Summary pages
+        T->>F: KG3A1 - GET event IDs
+        F-->>T: Ordered page
+    end
+    loop Details pages for expected IDs
+        T->>F: KG3A2 - GET event details
+        K-->>F: Read exact record offsets
+        F-->>T: Payload and Kafka metadata
+    end
+    Note over T,F: Tester compares actual and expected data
+    Note over T,I: Teardown and final Task report
 ```
 
-### 17.8 Test failure policy
+This diagram omits the complete Generator and Ingestor REST contracts and the MinIO-specific interactions.
 
-- A `FAILED` preparation status fails the test.
-- A Kafka `INDEX_OUT_OF_DATE` or missing indexed message fails the test.
-- An incomplete Kafka page (except the legitimate final page) fails the test.
-- Unexpected Kafka appends, retention/deletions, or other detected changes fail the test.
-- MinIO preparation, object retrieval, or data mismatch errors fail the test.
-- Teardown is best effort and must not conceal the original failure.
+The exact interleaving of publication and consumption depends on the Test configuration.
 
----
+### 15.8 Test Failure Policy
 
-**Version note:** This specification derives from Kafka README v2 and supersedes the Kafka cursor-based v1 design. It retains the approved Kafka topic-management behavior while adopting the unified InfraGate service, shared PostgreSQL instance, asynchronous preparation, and standard index-based pagination. The MinIO adapter's full specification remains in *InfraGate MinIO adapter specification*.
+HTTP admission success does not imply job success.
+
+A terminal FAILED status, synchronous API error, inconsistent count, or event mismatch causes the corresponding Test Step to fail.
+
+Tester records the failure and applies its generic Task execution policy.
+
+A Tester failure does not automatically cancel a previously admitted InfraGate job.
+
+A stopped or interrupted Test may leave data that requires manual investigation and cleanup.
+
+The first Test is designed for simple, sequential validation, not maximum throughput or exhaustive mismatch collection.
+
+## 16. Verification Scenarios
+
+Implement automated checks for the adapter's REST contracts, SQL model, Kafka interactions, and lifecycle behavior.
+
+Use isolated test resources. Do not run destructive verification scenarios against unrelated topics.
+
+### 16.1 Unit Tests
+
+- Validate all accepted and rejected path and pagination parameter values.
+- Verify the five Kafka enrichment statuses and their isEnable flags.
+- Verify the pagination envelope and responseCount calculation.
+- Verify exact ordered offset and ID mapping for records with offset gaps.
+- Verify duplicate IDs are retained rather than deduplicated.
+- Verify event UUID parsing and malformed record rejection.
+- Verify metadata mapping and Base64 header encoding, including duplicate names, nulls, and empty values.
+- Verify standard HTTP error responses and the global validity gate.
+
+### 16.2 Integration Tests
+
+**Table T18 — Integration verification cases**
+
+| Case | Expected behavior |
+|---|---|
+| Existing empty topic with nonzero offsets | KG1A2 returns true |
+| Existing nonempty topic | KG1A2 returns false using the conservative boundary rule |
+| Missing topic, synchronous query | HTTP 404, TOPIC_NOT_FOUND |
+| One-partition topic containing valid events | Build completes READY and exact count |
+| Topic with more than one partition | Build fails; no usable index |
+| Successfully enriched empty topic | READY with totalCount=0 |
+| Repeated event UUIDs at different offsets | Separate ordered index rows and detail matches |
+| Offset gaps | Continuous SQL positions; original offsets unchanged |
+| Summary page beyond last match | HTTP 200, correct totalCount, empty items |
+| Details page beyond last match | HTTP 200, correct matching totalCount, empty items |
+| Details UUID with no match | HTTP 404, EVENT_NOT_FOUND |
+| Index not enabled | HTTP 409, ENRICHMENT_NOT_READY |
+| Malformed record after a valid batch | FAILED; committed partial rows retained |
+| Successful cleanup | Kafka empty, related SQL rows removed |
+| Clean an already-empty topic | Successful cleanup without deleting topic |
+| Explicit rebuild | Previous results replaced; no duplicate locator rows |
+
+Include integration cases that check that InfraGate never commits Ingestor offsets.
+
+### 16.3 Concurrency Tests
+
+Verify that the single global worker does not execute two jobs at the same time.
+
+While a job occupies the execution slot, a conflicting admission returns OPERATION_CONFLICT.
+
+Verify fast HTTP 202 admission without waiting for Kafka or PostgreSQL job operations.
+
+Verify that status polling is independent of the worker thread.
+
+Event retrieval must reject a persisted disabled enrichment status.
+
+Verify that an admitted job can complete after the originating HTTP request has ended.
+
+Do not add a requirement for a durable reservation or eliminate the approved pre-worker status timing window in these tests.
+
+### 16.4 Recovery Tests
+
+- Interrupt a Build Job with committed partial rows. Restart and verify FAILED with retained evidence.
+- Interrupt a Clean Job before Kafka deletion completes. Verify the retained parent becomes FAILED.
+- Interrupt a Clean Job after Kafka deletion but before SQL cleanup. Verify manual recovery remains possible.
+- Simulate ordinary Kafka or SQL job errors. Verify the failure is recorded when persistence is available.
+- Simulate an unrecoverable SQL state failure. Verify valid=false and rejected operational requests.
+- Verify General diagnostic APIs remain reachable while the service is invalid.
+- Verify invalidity cannot be reset by an API call.
+- Verify that a successful manual restart after repair restores validity without resuming old jobs.
+
+### 16.5 Consistency Tests
+
+Verify that the adapter rejects an observed change in the captured Kafka boundaries during Build or retrieval.
+
+Verify that an exact-offset seek returning a later record never silently substitutes that record.
+
+Verify that a mismatched event UUID or malformed detail payload fails the entire response.
+
+Check that the parent count equals the actual indexed row count on successful Build completion.
+
+Check SQL foreign keys, unique positions, unique Kafka record locators, and non-unique original event IDs.
+
+Verify that both REST operations and background jobs apply their respective configured timeouts.
+
+Verify that a failed job retains its partial evidence and releases the global worker only when it has stopped.
+
+Test the documented observable consistency guarantees, not an unsupported transactional Kafka snapshot guarantee.
+
+## 17. Future Extensions
+
+This section records possible later versions. None of these capabilities are required for the MVP.
+
+### 17.1 Sparse Indexing
+
+For larger topics, consider storing offset checkpoints rather than one SQL locator per record.
+
+A sparse representation may reduce SQL storage and index-building cost.
+
+Exact record counts and event-ID lookup would still require an appropriate indexing or scanning strategy.
+
+Preserve the external REST pagination and event identity contracts.
+
+### 17.2 Multi-Partition Topics
+
+Support enrichment for topics with multiple partitions.
+
+Define a deterministic global page order and record-position mapping.
+
+Keep the actual partition and offset for every returned Kafka record.
+
+Do not assume offsets from different partitions form one global sequence.
+
+### 17.3 Multiple Datasets
+
+Support multiple datasets within a topic if later Test Scenarios require them.
+
+Define dataset-aware query scope and indexing without assigning Tester-specific business logic to InfraGate.
+
+The current topic-wide APIs and duplicate event handling remain the baseline.
+
+### 17.4 Parallel Job Execution
+
+Replace the single global worker with a bounded worker pool if parallel Tests or multiple independently managed resources require it.
+
+Define per-resource concurrency, durable admission, cancellation, and safe interaction with event retrieval.
+
+These additional coordination requirements are deferred.
+
+### 17.5 Automatic Recovery
+
+Consider resumable Build Jobs, resumable Clean Jobs, persisted progress, and automatic failure recovery.
+
+Later versions may inspect incomplete SQL and source data and continue an interrupted operation safely.
+
+Automatic recovery must preserve the same observable status, count, and consistency contracts.
+
+### 17.6 Completion Notifications
+
+Introduce optional asynchronous completion notifications for Tester.
+
+A later version could replace repeated status polling with a notification mechanism.
+
+The MVP retains simple REST admission and separate polling Steps.
+
+### 17.7 Stronger Snapshot Integrity
+
+Consider stronger source identities, topic recreation detection, record fingerprints, or versioned enrichment snapshots.
+
+These mechanisms may detect changes not observable through the current boundary checks.
+
+The MVP relies on Tester to maintain stable source data.
+
+### 17.8 Deployment Alternatives
+
+Retain the Kafka and MinIO adapters as one InfraGate microservice in the MVP.
+
+Future deployments could use separate services or independently scaled workers if justified by workload and operations.
+
+Additional infrastructure adapters can be documented in their own files under docs.
+
+## 18. References
+
+### Project documentation
+
+- [InfraGate main README](../README.md)
+- [InfraGate MinIO adapter](infra-gate-minio.md) — separate design review pending
+- [CommerceETLAV Manager](https://github.com/orbartal/commerce-etlav-manager)
+- [Manager — Architecture](https://github.com/orbartal/commerce-etlav-manager/blob/main/docs/architecture.md)
+- [Manager — Events](https://github.com/orbartal/commerce-etlav-manager/blob/main/docs/events.md)
+- [CommerceETLAV Tester](https://github.com/orbartal/commerce-etlav-tester)
+- [CommerceETLAV Generator](https://github.com/orbartal/commerce-etlav-generator)
+- [CommerceETLAV Ingestor](https://github.com/orbartal/commerce-etlav-ingestor)
+
+### Technology documentation
+
+- [Apache Kafka documentation](https://kafka.apache.org/documentation/)
+- [Apache Kafka project](https://kafka.apache.org/)
+- [PostgreSQL documentation](https://www.postgresql.org/docs/)
+- [Spring Boot documentation](https://docs.spring.io/spring-boot/)
+- [Springdoc OpenAPI](https://springdoc.org/)
+- [Docker Compose documentation](https://docs.docker.com/compose/)
+
+The main InfraGate README owns shared development, Docker deployment, and service configuration guidance.
+
