@@ -1,14 +1,15 @@
-# CommerceETLAV — InfraGate MinIO Complete Design Summary
+# InfraGate MinIO
 
-**Version:** 1.2
+[← CommerceETLAV InfraGate](../README.md) | [← CommerceETLAV Manager](https://github.com/orbartal/commerce-etlav-manager)
 
-**Status:** Approved design handoff covering MI01–MI09.
+This document specifies the MinIO adapter of the CommerceETLAV InfraGate microservice.
 
-All nine MinIO groups are consolidated here, including the Storage and Enrichment contracts and the approved SQL model.
+Read the [main InfraGate README](../README.md) first for shared architecture, General APIs, validity, job execution,
+REST conventions, and deployment requirements.
 
-This document replaces the separate MinIO handoffs for the purpose of generating the final adapter specification.
+The MinIO adapter provides storage inspection, asynchronous cleanup and enrichment, and paginated event retrieval.
 
-No application code or GitHub repository changes are made by this document.
+> **Design status:** Approved MinIO MVP design. This is an implementation specification, not an implemented application.
 
 ## Table of Contents
 
@@ -96,18 +97,25 @@ No application code or GitHub repository changes are made by this document.
   - [8.4 Consistency Limitations](#84-consistency-limitations)
   - [8.5 Failure Handling and Recovery](#85-failure-handling-and-recovery)
 - [9. MI09 — Tester Integration](#9-mi09--tester-integration)
-  - [9.1 Scope and Approval](#91-scope-and-approval)
-  - [9.2 Revised Phase Boundaries](#92-revised-phase-boundaries)
-  - [9.3 Complete Revised Logical Step List](#93-complete-revised-logical-step-list)
+  - [9.1 Test Scope](#91-test-scope)
+  - [9.2 Phase Boundaries](#92-phase-boundaries)
+  - [9.3 Complete Logical Step List](#93-complete-logical-step-list)
   - [9.4 Execution and Validation Rules](#94-execution-and-validation-rules)
   - [9.5 Complete InfraGate API Inventory](#95-complete-infragate-api-inventory)
-- [10. Cross-Document Follow-up](#10-cross-document-follow-up)
-  - [10.1 MinIO Adapter Document](#101-minio-adapter-document)
-  - [10.2 Kafka Adapter Document](#102-kafka-adapter-document)
-  - [10.3 Main InfraGate README](#103-main-infragate-readme)
-  - [10.4 Tester README](#104-tester-readme)
-- [11. Approved Next Steps](#11-approved-next-steps)
+- [10. Configuration and Timeouts](#10-configuration-and-timeouts)
+  - [10.1 Technology Stack](#101-technology-stack)
+  - [10.2 MinIO Configuration](#102-minio-configuration)
+  - [10.3 PostgreSQL Configuration](#103-postgresql-configuration)
+  - [10.4 Timeouts and Concurrency](#104-timeouts-and-concurrency)
+- [11. Verification Scenarios](#11-verification-scenarios)
+  - [11.1 Unit Tests](#111-unit-tests)
+  - [11.2 Integration Tests](#112-integration-tests)
+  - [11.3 Concurrency Tests](#113-concurrency-tests)
+  - [11.4 Failure and Recovery Tests](#114-failure-and-recovery-tests)
+  - [11.5 E2E Verification](#115-e2e-verification)
 - [12. References](#12-references)
+  - [Project Documentation](#project-documentation)
+  - [External Documentation](#external-documentation)
 
 ## 1. MI01 — MinIO Domain
 
@@ -149,7 +157,7 @@ A dataset with no objects does not appear in the native prefix listing.
 
 An absent dataset and an empty dataset are equivalent in the MVP, provided the bucket exists.
 
-InfraGate does not own Scenarios or Tasks. It does not require their identity to execute any of these three queries.
+InfraGate does not own Scenarios or Tasks. Its Storage queries do not require their identities.
 
 Bucket creation and deletion are infrastructure responsibilities.
 
@@ -217,7 +225,6 @@ If later scale makes repeated enumeration expensive, consider a cached or persis
 
 These are optional future improvements, not implementation requirements.
 
-The final adapter README must preserve the MVP and later-version assumptions documented here.
 
 ## 2. MI02 — REST API Groups
 
@@ -840,7 +847,6 @@ The final tables are minio_dataset_enrichment and minio_event_index, defined in 
 
 Delete child minio_event_index rows using the selected parent UUID, then delete the parent row.
 
-Use the approved schema, not the provisional SQL entity descriptions from the earlier cleanup summary.
 
 #### 3.4.7 Failure Handling and Recovery
 
@@ -879,7 +885,7 @@ Do not automatically continue or resume the cleanup.
 
 The user may investigate and initiate an explicit new cleanup after a successful restart where required.
 
-Use the approved physical schema in MI06 and the shared startup rules in MI08.
+Use the SQL schema in MI06 and the shared startup rules in MI08.
 
 #### 3.4.8 Tester Integration
 
@@ -911,7 +917,7 @@ A Tester timeout does not cancel an admitted InfraGate job.
 
 The existing Teardown safety check must account for attempted MinIO Clean Jobs, including lost admission responses.
 
-The revised Tester Step numbers are 15, 16, and 17. The full plan is in MI09.
+The corresponding Tester Steps are 15, 16, and 17. The full plan is in MI09.
 
 ## 4. MI04 — Enrichment API
 
@@ -923,7 +929,7 @@ The SQL index supports numeric, zero-based event pagination without exposing Min
 
 The original event payloads remain in MinIO.
 
-The owner approved Option A: enumerate object keys and extract event IDs without downloading event payloads during enrichment.
+Enumerate object keys and extract event IDs without downloading event payloads during enrichment (Option A).
 
 This differs from Kafka enrichment, which reads each Kafka record's payload to obtain its original event ID.
 
@@ -1241,7 +1247,7 @@ An unrelated filename, nested object key, folder-marker object, or invalid event
 
 The first invalid key fails enrichment immediately. Do not silently skip it and mark a partial collection READY.
 
-The owner explicitly approved failing fast and with minimal processing in MVP.
+MVP fails fast: stop at the first invalid key, rather than continuing to build a partial index.
 
 The Build Job does not download, parse, inspect, or validate event JSON content.
 
@@ -1264,59 +1270,6 @@ Mark READY with the exact count only when the complete index is constructed.
 An index is usable only while its status has isEnable=true and the shared service valid flag is true.
 
 MG1A4 cleans the MinIO objects as well as the corresponding index and enrichment rows.
-
-### MinIO SQL Data Model
-
-InfraGate uses two PostgreSQL tables for MinIO enrichment.
-
-Both tables use randomly generated UUIDv4 primary keys.
-
-#### minio_dataset_enrichment
-
-Contains the enrichment state and metadata of a single MinIO dataset.
-
-| Column | SQL Type | Constraints | Description |
-|---|---|---|---|
-| id | UUID | PK, NOT NULL | Unique enrichment identifier |
-| bucket_name | TEXT | NOT NULL | MinIO bucket name |
-| dataset_id | UUID | NOT NULL | Original dataset identifier |
-| status | VARCHAR | NOT NULL | Enrichment status enum value |
-| total_count | BIGINT | Nullable | Total number of indexed events |
-| message | TEXT | Nullable | Status or failure description |
-| updated_at | TIMESTAMPTZ | NOT NULL | Last update timestamp |
-| enriched_at | TIMESTAMPTZ | Nullable | Last successful enrichment timestamp |
-
-**Unique constraints:**
-
-- (bucket_name, dataset_id)
-
-#### minio_event_index
-
-Contains the original event IDs and their positions within an enriched dataset.
-
-| Column | SQL Type | Constraints | Description |
-|---|---|---|---|
-| id | UUID | PK, NOT NULL | Unique index row identifier |
-| dataset_enrichment_id | UUID | FK, NOT NULL | References minio_dataset_enrichment.id |
-| position | BIGINT | NOT NULL | Zero-based position within the dataset |
-| event_id | UUID | NOT NULL | Original Generator event identifier |
-
-**Unique constraints:**
-
-- (dataset_enrichment_id, position)
-- (dataset_enrichment_id, event_id)
-
-#### Design Notes
-
-- One dataset enrichment row can contain zero or more event index rows.
-- Positions are continuous, starting at zero.
-- Positions follow lexicographic MinIO object-key ordering.
-- The event_id is not globally unique across datasets.
-- The position index enables efficient random-access pagination.
-- The event_id index enables efficient individual event lookup.
-- Event payloads remain in MinIO and are not duplicated in PostgreSQL.
-- Object keys are reconstructed using {datasetId}/{eventId}.json.
-- A successful Clean Job deletes the child rows before deleting their parent.
 
 ### 4.8 Failure Handling and Consistency
 
@@ -1551,7 +1504,7 @@ The normalized event details item has exactly four top-level properties:
 | payload | Complete original event object |
 | metadata | Adapter-specific metadata |
 
-The owner approved exactly these four MinIO metadata fields:
+MinIO metadata contains exactly these four fields:
 
 | Field | Source |
 |---|---|
@@ -1689,7 +1642,7 @@ Controlled concurrent reads could reduce waiting time, without changing the nati
 
 ### 6.1 Approved SQL Data Model
 
-Both table names, all columns, and the three unique constraints are explicitly approved.
+The following two tables and three unique constraints define the MinIO adapter persistence contract.
 
 The shared InfraGate PostgreSQL database contains distinct Kafka and MinIO tables.
 
@@ -1771,7 +1724,7 @@ Do not repeat bucket_name or dataset_id in minio_event_index.
 
 Do not store object_key as another SQL column.
 
-The owner explicitly approved reconstructing the key:
+Reconstruct the object key from the dataset and event UUIDs:
 
 ```text
 {datasetId}/{eventId}.json
@@ -1815,7 +1768,7 @@ A successful cleanup leaves no current enrichment row and reports NOT_ENRICHED f
 
 #### 6.2.1 Building the Index in Linear Source Processing
 
-The owner approved Option A: read only the original event UUID from each object key during enrichment.
+The MVP uses Option A: read only the original event UUID from each object key during enrichment.
 
 Use ListObjectsV2 with the exact prefix, no delimiter, and a maximum of 1,000 keys per native request.
 
@@ -1924,7 +1877,7 @@ The reconstructed object key is used for the actual native GetObject request.
 
 ### 7.1 Asynchronous Execution
 
-The owner approved the same execution standards and patterns as Kafka.
+Both adapters use the same execution standards and patterns.
 
 Use shared Java classes where practical, rather than duplicating generic executor, validity, DTO, and error-handling logic.
 
@@ -2039,7 +1992,7 @@ No automatic retry, resume, or recovery algorithm is required.
 
 ### 8.3 Required Metadata Validation — Approved Option A
 
-The owner explicitly selected strict validation for MinIO details retrieval.
+MinIO event-details retrieval requires strict validation of the Ingestor metadata.
 
 Both ingestedAt and storedAt must exist and contain valid ISO-8601 UTC timestamps.
 
@@ -2076,7 +2029,7 @@ Tester guarantees stable source data during Build and subsequent validation.
 
 Do not add source fingerprints, periodic scans, object-version tracking, or extra native calls merely to improve MVP detection guarantees.
 
-The owner accepted this limitation for MVP. Later versions may improve detection if necessary.
+This is an explicit MVP limitation. Later versions may improve detection if necessary.
 
 ### 8.5 Failure Handling and Recovery
 
@@ -2098,23 +2051,20 @@ Only a successful manual restart after investigation restores validity in MVP.
 
 ## 9. MI09 — Tester Integration
 
-### 9.1 Scope and Approval
+### 9.1 Test Scope
 
-The first Test plan had 39 approved logical Steps.
+The first event-only E2E Test uses 42 logical Steps with asynchronous Kafka and MinIO cleanup and enrichment.
 
-Asynchronous Kafka cleanup adds one polling Step.
+Each cleanup uses three separate Steps: submit the Clean Job, poll the status, and verify source emptiness.
 
-Asynchronous MinIO cleanup replaces the previous single cleanup-and-empty-confirmation Step with three Steps.
+Step 3 queries GG1A2 and requires valid=true. GG1A1 is a general diagnostic API, not an additional Test Step.
 
-This adds two further logical Steps, for a new approved total of 42.
+MG1A1 and MG1A2 are available for manual investigation and are not used in the first E2E Test.
 
-The user approved modification of the readiness query at Step 3 without adding another Step.
+The [Tester README](https://github.com/orbartal/commerce-etlav-tester) owns the complete Test execution contract.
+This section provides the associated InfraGate interactions, ordering, and expected outcomes.
 
-The user approved retaining MinIO bucket/dataset listing APIs for manual investigation only.
-
-Tester does not call MG1A1 or MG1A2 in the first E2E Test.
-
-### 9.2 Revised Phase Boundaries
+### 9.2 Phase Boundaries
 
 | Phase | First Step | Last Step | Count | Policy |
 |---|---:|---:|---:|---|
@@ -2123,21 +2073,21 @@ Tester does not call MG1A1 or MG1A2 in the first E2E Test.
 | TEARDOWN | 37 | 42 | 6 | ALWAYS |
 | Total | 1 | 42 | 42 | |
 
-The inclusive SCENARIO boundaries become:
+The inclusive SCENARIO boundaries are:
 
 ```java
 new TestPhases(21, 36)
 ```
 
-The general TaskExecuter, ScenarioLogic, and Test construction model remain unchanged.
+Tester owns the generic TaskExecuter, ScenarioLogic, and Test construction model.
 
-### 9.3 Complete Revised Logical Step List
+### 9.3 Complete Logical Step List
 
-The following table derives from the approved original 39-Step plan plus the approved InfraGate changes.
+The following table records the first event-only E2E Test. The Tester README owns its detailed execution contract.
 
 Each logical Step still has fresh TaskStep instances per execution.
 
-| New index | Phase | Operation | Behavior |
+| Step index | Phase | Operation | Behavior |
 |---:|---|---|---|
 | 1 | SETUP | Check Generator readiness | SINGLE |
 | 2 | SETUP | Check Ingestor readiness | SINGLE |
@@ -2182,11 +2132,11 @@ Each logical Step still has fresh TaskStep instances per execution.
 | 41 | TEARDOWN | Verify no Test-initiated MinIO job remains active | POLLING |
 | 42 | TEARDOWN | Generate and persist final report | REPORT |
 
-The original readiness Step 3 now calls GG1A2 rather than a generic health check.
+Readiness Step 3 calls GG1A2 and requires valid=true.
 
 A separate additional health Step is not required.
 
-Reconcile this table with the current Tester README when preparing the modification document after the InfraGate PR is merged.
+The Tester README is authoritative for detailed Step behavior, timeouts, invocation limits, and report content.
 
 ### 9.4 Execution and Validation Rules
 
@@ -2271,105 +2221,202 @@ The remaining endpoints are synchronous queries.
 
 The first Test does not require the bucket and dataset listing APIs. Keep them for human manual investigation.
 
-## 10. Cross-Document Follow-up
+## 10. Configuration and Timeouts
 
-### 10.1 MinIO Adapter Document
+The [main InfraGate README](../README.md) defines shared application configuration, global validity, and deployment.
 
-Generate the complete approved `docs/infra-gate-minio.md` from this consolidated design summary.
+The [Manager repository](https://github.com/orbartal/commerce-etlav-manager) defines the actual Docker environment.
 
-Follow the Kafka adapter's documentation structure where applicable.
+### 10.1 Technology Stack
 
-Include all eight REST APIs, native S3 operations, both SQL tables, indexed position pagination, and the approved diagrams.
+| Technology | Responsibility |
+|---|---|
+| AWS SDK for Java v2 — S3 client | S3-compatible calls to MinIO |
+| MinIO | Original ingested event-object storage |
+| PostgreSQL | Dataset enrichment status and ordered event-ID index |
+| Java and Spring Boot | REST controllers, adapter logic, configuration, and dependency injection |
 
-Make the key-only Build and first-page batch-deletion algorithms explicit.
+Use the shared Java, Spring Boot, and SQL technology stack defined in the main README.
 
-Document the different responsibilities of InfraGate storage ordering and Tester logical ordering.
+### 10.2 MinIO Configuration
 
-Include the approved MVP/future assumptions and individual payload-retrieval limitation.
+The following values are static configuration provided through Spring Boot and the deployment environment.
 
-Do not include shared development/deployment instructions redundantly in the adapter document.
+They are not settings that can be changed by a runtime REST API.
 
-### 10.2 Kafka Adapter Document
+| Configuration | MVP requirement |
+|---|---|
+| S3 endpoint | MinIO endpoint provided by the Manager deployment |
+| S3 authentication | Credentials supplied through the deployment environment |
+| S3 region and addressing | Client configuration compatible with the deployed MinIO endpoint |
+| Event bucket | Configured event bucket; expected name is stores.commerce.events |
+| Object-key format | Canonical dataset UUID / event UUID.json, as defined in Section 1.2 |
+| Bucket versioning | Disabled for the MVP event bucket |
+| Native object-list page size | At most 1,000 keys |
+| Delete batch size | At most 1,000 keys |
+| SQL insert batch size | Bounded batches; size selected during implementation |
+| Client timeouts | Bounded by the remaining REST or background-job time budget |
 
-Review the latest Kafka adapter specification, including the generated v4.0 draft and any owner's edits.
+The Manager initialization service provisions the bucket before InfraGate handles operational requests.
 
-Update summary pagination to explicitly use the indexed position range instead of SQL OFFSET.
+InfraGate does not create or remove buckets, and it does not require hard-coded MinIO addresses or credentials.
 
-Explain the benefit of the unique (topic_enrichment_id, position) index.
+Configure the S3 client for the deployment's endpoint, region, addressing, and authentication requirements.
 
-Keep Kafka details paging over duplicate matches correct. A global positional slice is not the same as a filtered ordinal slice.
+Do not log or publish access credentials. Grant only the storage permissions needed by the adapter.
 
-Align Kafka Tester-integration descriptions with Step 3 (GG1A2) and the approved 42-Step plan.
+For local deployment, prefer credentials whose deletion permissions are scoped to test storage. No new RBAC feature is required.
 
-Update any stale provisional descriptions after the MinIO design has been completed.
+MG1A1 reports the actual accessible bucket list. The configured event bucket remains a deployment convention.
 
-Do not silently add new Kafka APIs or change its approved payload, metadata, or duplicate-event contracts.
+The selected bucket and canonical dataset UUID define the scope of each dataset-specific operation.
 
-### 10.3 Main InfraGate README
+### 10.3 PostgreSQL Configuration
 
-Finish the root README after both adapter documents are complete.
+Both adapters use the shared InfraGate PostgreSQL instance, with separate adapter-specific tables.
 
-- Explain that Scenario, Task/Test, Dataset, and Event are cross-service concepts.
-- InfraGate does not own Scenarios or Tasks and does not perform business validation.
-- Kafka works with topics and MinIO with bucket/dataset scope.
-- Document all three General, Kafka, and MinIO API categories.
-- List the two General APIs, seven Kafka APIs, and eight MinIO APIs as appropriate.
-- Document the shared five-state enum, validity gate, job timeout, and single global executor.
-- Document shared Java logic and separate adapter-specific persistence/client responsibilities.
-- Retain one shared PostgreSQL instance with separate adapter tables.
-- Reference both complete adapter files from the root README.
-- Keep shared development, deployment, initialization, and operational procedures in the root README.
+Create or migrate the two MinIO tables and their constraints before enabling operational requests.
 
-The root README is read first; each adapter document can then be read independently.
+Supply connection details through the deployment environment. Do not duplicate event payloads in SQL.
 
-### 10.4 Tester README
+The shared startup checks validate SQL access, required tables, and applicable MinIO connectivity.
 
-After the owner merges the InfraGate documentation PR, review the latest Tester README and the merged InfraGate files.
+Reconcile interrupted Build and Clean Jobs using the failure-handling rules in Section 8.
 
-Only then generate the requested Tester README modification document.
+### 10.4 Timeouts and Concurrency
 
-Update the API map, code names, sequence diagrams, TaskStep descriptions, step numbers, Scenario configuration, SQL registration, and phase boundaries.
+| Configuration | Default | Scope |
+|---|---:|---|
+| REST operation timeout | 20 seconds | One synchronous API operation |
+| Background job timeout | 300 seconds | One Build or Clean Job |
+| Global concurrent jobs | 1 | Kafka and MinIO combined |
 
-Update report examples to reflect 42 logical Steps and report generation at Step 42.
+The two timeouts are independently configurable static values. The MVP concurrency limit is one job.
 
-Preserve the generic task architecture, per-invocation execution constraints, and manual-review rules.
+Both adapters share the same single-thread worker and validity flag.
 
-No additional TaskStep is needed for the two MinIO listing APIs or for a separate InfraGate health check.
+A Build or Clean Job starts its timeout when the worker begins execution.
 
-Do not modify Generator or Ingestor solely to implement more advanced InfraGate recovery.
+On timeout, stop starting new work, terminate active client operations where supported, and record failure.
 
-## 11. Approved Next Steps
+The job must no longer be able to modify storage or SQL before the execution slot is released.
 
-Follow the owner's requested order:
+A Tester-side timeout or disconnect does not cancel a previously admitted InfraGate job.
 
-1. Generate the complete `docs/infra-gate-minio.md`.
-2. Update `docs/infra-gate-kafka.md` for changes required by the latest discussion.
-3. Update the main InfraGate `README.md` to reflect both adapters.
-4. Review the owner's InfraGate PR; the owner merges it after the review confirms no blocking issues.
-5. Generate the Tester README modification document after the InfraGate PR is merged.
-6. Review the owner's Tester PR; the owner merges it after the review confirms no blocking issues.
+Tester polling and TaskStep configuration belong to Tester, not InfraGate.
 
-All nine MinIO design groups are approved. No further design decisions are required before preparing the documents.
+## 11. Verification Scenarios
 
-The owner will handle the GitHub commits, PRs, and merges.
+These are planned verification cases for the MinIO adapter implementation.
+
+They specify expected behavior, not completed or executed test results.
+
+### 11.1 Unit Tests
+
+| Subject | Expected verification |
+|---|---|
+| Resource identity | Bucket and dataset UUID identify exactly one dataset scope |
+| Canonical key | Reconstruct and validate the exact dataset/event UUID key |
+| Invalid keys | Reject malformed UUIDs, extra path segments, folder markers, and invalid suffixes during Build |
+| Prefix filtering | Ignore non-UUID top-level prefixes when listing datasets |
+| Numeric pagination | Validate defaults, range, arithmetic, counts, and out-of-range pages |
+| SQL position range | Return the correct zero-based range without skipping preceding rows |
+| Status enum | Only READY has isEnable=true |
+| Event normalization | Return original payload unchanged with the four MinIO metadata fields |
+| Error mapping | Return the documented HTTP code, errorCode, and message |
+
+Use representative tests for identifiers, zero and nonzero counts, and page boundaries.
+
+### 11.2 Integration Tests
+
+Use an actual MinIO test bucket and the InfraGate PostgreSQL schema in the local integration environment.
+
+| Scenario | Expected behavior |
+|---|---|
+| List accessible buckets | MG1A1 reports the actual bucket names and complete totalCount |
+| List dataset prefixes | MG1A2 filters invalid prefixes and returns deterministic pages and exact count |
+| Truncated native listing | Follow continuation tokens across pages; never return an incomplete totalCount |
+| Absent or empty dataset | MG1A3 returns empty=true when the bucket exists |
+| Nonempty dataset | MG1A3 returns empty=false for any object under the exact prefix |
+| Missing bucket | Synchronous resource query returns 404 BUCKET_NOT_FOUND |
+| Cleanup of populated dataset | MG1A4 returns 202; worker deletes source objects and then related SQL rows |
+| Cleanup of empty dataset | Job completes with NOT_ENRICHED and source emptiness confirmed |
+| Multiple delete batches | Clear the entire selected prefix and preserve unrelated objects |
+| Build with valid event keys | MG2A1 returns 202; complete key-only Build reaches READY with exact totalCount |
+| Empty Build | READY with totalCount=0 and no child rows |
+| Explicit rebuild | Replace the previous index and record the new outcome |
+| Event summary | MG3A1 returns indexed IDs in lexicographic key order, without GetObject |
+| Deep page | MG3A1 uses the indexed position range and returns the correct IDs regardless of prior requests |
+| Event details | MG3A2 reads the selected object, validates it, and returns the normalized paginated result |
+| Missing indexed event ID | MG3A2 returns 404 EVENT_NOT_FOUND |
+| Out-of-range matching details page | HTTP 200 with unchanged totalCount, no items, and no object retrieval |
+| Repeated write to same key | One current MinIO object and one index row for that dataset/event ID |
+
+Verify that the Build Job does not read event payloads.
+
+Verify that the summary query reads its result from SQL without native source enumeration.
+
+### 11.3 Concurrency Tests
+
+- Submit a supported job while another Kafka or MinIO job is active. Require HTTP 409 OPERATION_CONFLICT.
+- Verify that both adapter types share one worker and that admission does not wait for infrastructure execution.
+- Verify that a synchronous query or background timeout does not release the slot while work can continue.
+- Verify that operational requests are rejected when global valid=false, while General diagnostics remain accessible.
+
+The accepted interval between admission and the worker's first status update is an MVP limitation.
+
+Do not require a new reservation or status-overlay feature to eliminate this interval.
+
+### 11.4 Failure and Recovery Tests
+
+| Failure case | Expected behavior |
+|---|---|
+| Invalid object key during Build | Stop at the first invalid key; record FAILED and preserve committed partial rows |
+| Listing failure during Build | FAILED; no successful partial index |
+| Per-object deletion failure | Stop cleanup; preserve remaining SQL evidence |
+| Post-deletion emptiness check fails | Do not remove enrichment data or report successful cleanup |
+| SQL failure | Preserve remaining evidence and mark FAILED when reliable persistence is available |
+| Reliable internal state cannot be maintained | Global valid=false; no automatic recovery |
+| Interrupted Build or Clean | Startup reconciliation marks the operation FAILED without resuming it |
+| Missing indexed source object | Reject retrieval and invalidate the affected enrichment |
+| Invalid stored JSON or UUID mismatch | Reject retrieval and invalidate the affected enrichment |
+| Missing or malformed required timestamps | Reject retrieval and record FAILED if persistence remains available |
+| Ordinary temporary request error | Return the appropriate error; do not claim an inconsistency without evidence |
+
+A successful manual restart restores global validity only after successful startup checks and reconciliation.
+
+No Test should assume automatic job retries or automatic restoration of deleted objects.
+
+### 11.5 E2E Verification
+
+The first event-only Test validates Generator, Kafka, Ingestor, and MinIO through the participating services.
+
+Tester uses InfraGate for Kafka and MinIO instead of communicating through native clients.
+
+Section 9 records the 42-Step execution plan. The Tester repository defines its detailed logic and reports.
+
+Verify stable-source assumptions, exact counts and event identity, and logical ordering using the five selected fields.
+
+Do not add a MinIO full-dataset consistency scan merely to improve the approved MVP detection limits.
 
 ## 12. References
 
-- `commerce_etlav_infragate_minio_mg1a1-mg1a3_summary_v1.0.md` — domain, API groups, listing, and emptiness.
-- `commerce_etlav_infragate_minio_mg1a4_cleanup_v1.0.md` — asynchronous cleanup of MinIO and PostgreSQL data.
-- `commerce_etlav_infragate_minio_mi04_enrichment_api_v1.0.md` — Build Job, status API, and key-only enrichment.
-- `commerce_etlav_infra_gate_kafka_v4.0.md` — previously generated Kafka specification.
-- `commerce_etlav_infragate_README_v4.0.md` — previously generated root README draft.
-- `commerce_etlav_tester_infragate_followup_v1.0.txt` — Kafka-only Tester follow-up, superseded where this summary finalizes the later MinIO decisions.
-- `08_commerce_etlav_e2e_test_steps_v1.0.txt` — original approved 39-Step Test plan.
-- [CommerceETLAV InfraGate repository](https://github.com/orbartal/commerce-etlav-infra-gateway)
-- [CommerceETLAV Tester repository](https://github.com/orbartal/commerce-etlav-tester)
-- [Amazon S3 ListObjectsV2 API](https://docs.aws.amazon.com/AmazonS3/latest/API/API_ListObjectsV2.html)
-- [Amazon S3 GetObject API](https://docs.aws.amazon.com/AmazonS3/latest/API/API_GetObject.html)
+### Project Documentation
+
+- [CommerceETLAV InfraGate — shared specification](../README.md)
+- [CommerceETLAV InfraGate — Kafka adapter](infra-gate-kafka.md)
+- [CommerceETLAV Manager](https://github.com/orbartal/commerce-etlav-manager)
+- [CommerceETLAV Tester](https://github.com/orbartal/commerce-etlav-tester)
+- [CommerceETLAV Generator](https://github.com/orbartal/commerce-etlav-generator)
+- [CommerceETLAV Ingestor](https://github.com/orbartal/commerce-etlav-ingestor)
+
+### External Documentation
 
 - [Amazon S3 ListBuckets API](https://docs.aws.amazon.com/AmazonS3/latest/API/API_ListBuckets.html)
+- [Amazon S3 ListObjectsV2 API](https://docs.aws.amazon.com/AmazonS3/latest/API/API_ListObjectsV2.html)
 - [Amazon S3 DeleteObjects API](https://docs.aws.amazon.com/AmazonS3/latest/API/API_DeleteObjects.html)
+- [Amazon S3 GetObject API](https://docs.aws.amazon.com/AmazonS3/latest/API/API_GetObject.html)
 - [Amazon S3 — Organizing objects using prefixes](https://docs.aws.amazon.com/AmazonS3/latest/userguide/using-prefixes.html)
 - [MinIO — S3 API compatibility](https://docs.min.io/aistor/developers/s3-api-compatibility/)
 
-The implementation phase will select the exact deployment dependency versions.
+Exact dependency versions and deployment values are selected during implementation.
