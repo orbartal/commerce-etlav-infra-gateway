@@ -7,6 +7,14 @@ This document specifies the Kafka adapter of the CommerceETLAV InfraGate microse
 
 Read the [main InfraGate README](../README.md) first for shared architecture, General APIs, global validity, job execution, and REST standards.
 
+Kafka and [MinIO](infra-gate-minio.md) are adapters within the same InfraGate microservice.
+
+The main README defines the common contracts for both adapters. Shared information is also repeated here for context.
+
+These common contracts include global validity, job execution, enrichment statuses, pagination, errors, and timeouts.
+
+This document defines Kafka-specific behavior, SQL tables, native Kafka operations, and REST contracts.
+
 The Kafka adapter provides topic inspection, asynchronous cleanup and enrichment, and paginated retrieval of Kafka events.
 
 > **Design status:** Approved Kafka MVP design. This is an implementation specification, not an assertion that the application has been implemented.
@@ -211,7 +219,7 @@ flowchart TB
         V[Shared validity service]
         RP[Kafka repositories]
         DB[("PostgreSQL<br/>Kafka adapter tables")]
-        M["MinIO adapter<br/>Design TODO"]
+        M["MinIO adapter"]
 
         R --> V
         R --> S
@@ -237,10 +245,8 @@ flowchart TB
 
     classDef service fill:#e8f0fe,stroke:#2563eb,color:#172554;
     classDef infra fill:#f1f5f9,stroke:#64748b,color:#0f172a;
-    classDef todo fill:#fff3cd,stroke:#b45309,color:#78350f;
-    class T,R,S,E,P,X,V,RP service;
+    class T,R,S,E,P,X,V,RP,M service;
     class K,DB infra;
-    class M todo;
     linkStyle 13,14 stroke:#2563eb,stroke-width:2px;
     linkStyle 15,16,17,18 stroke:#ea580c,stroke-width:2px;
 ```
@@ -621,7 +627,9 @@ Only `READY` sets `isEnable=true` in the MVP.
 
 The internal attribute is not an additional JSON response property or SQL Boolean column.
 
-The Kafka enum is approved. The exact MinIO lifecycle enum is subject to the separate MinIO design review.
+Kafka and MinIO use the same enrichment status enum and isEnable semantics in the MVP.
+
+The shared enum is defined in the main InfraGate README. Adapter-specific state transitions are documented in each adapter document.
 
 Global InfraGate validity is independent of a topic's enrichment status.
 
@@ -706,7 +714,13 @@ Example response:
 
 Retrieve the requested page of original event ID strings from `kafka_event_offset`, ordered by SQL position.
 
-The total count is the complete number of indexed records in this topic's enrichment.
+Use a direct range over the continuous zero-based SQL positions for the selected current enrichment.
+
+For a request with index=5000 and size=100, the requested position range is 500000 through 500099.
+
+Read the exact totalCount from the READY parent row's total_count. It is the complete number of indexed records.
+
+See [Section 8.8](#88-pagination) for the range calculation and [Section 9.4](#94-constraints-and-indexes) for its supporting index.
 
 Every matching record contributes one ID to the results, including duplicates.
 
@@ -726,6 +740,10 @@ GET /api/v1/kafka/event/details/topics/{topic}/events/{eventId}?index=0&size=10
 - Success: HTTP 200.
 
 Query SQL for the total number of matching index rows, then retrieve the requested ordered page of record locators.
+
+Filter by the current enrichment ID and the requested event ID before paging.
+
+The page index refers to the filtered matches, not to absolute positions in the complete topic index.
 
 Use the exact indexed partition and actual Kafka offset to retrieve each original record.
 
@@ -919,15 +937,77 @@ Use the shared pagination envelope from the root README.
 | index | 0 | 0 | Nonnegative zero-based integer |
 | size | 100 | 10 | Integer from 1 to 1000 |
 
-The first position in a page of a matching collection is `index × size`.
+The zero-based page index identifies a page within the matching collection.
 
-Use safe arithmetic for the page start. An invalid value or unsupported numeric range returns `INVALID_REQUEST`.
+Compute page bounds by using checked integer arithmetic:
 
-For KG3A1, the collection is all rows belonging to the selected current enrichment.
+```text
+startPosition = index * size
+endPosition = startPosition + size
+```
 
-For KG3A2, the collection is all rows belonging to the current enrichment with the requested event ID.
+The lower bound is inclusive and the upper bound is exclusive.
 
-The matched collection is ordered by position before paging.
+Reject invalid parameters or unsupported numeric ranges, including arithmetic overflow, with HTTP 400 and INVALID_REQUEST.
+
+**KG3A1 — Direct position-range paging**
+
+The matching collection is all rows belonging to the selected current enrichment.
+
+During a successful Build Job, the worker assigns one continuous SQL position to each readable record in Kafka offset order.
+
+For example, with size=100, page 0 covers positions 0–99, page 1 covers 100–199, and page 5000 covers 500000–500099.
+
+The API can query any page without reading previous pages or traversing the Kafka records.
+
+The following SQL illustrates the indexed summary query. The named parameters represent bound values.
+
+```sql
+SELECT event_id
+FROM kafka_event_offset
+WHERE topic_enrichment_id = :enrichmentId
+  AND position >= :startPosition
+  AND position < :endPosition
+ORDER BY position;
+```
+
+Read totalCount from total_count in the usable parent row. Read that parent and its selected child rows consistently.
+
+The composite B-tree index on (topic_enrichment_id, position) supports the range query.
+
+For N indexed records and K returned rows, the approximate index access complexity is O(log N + K).
+
+This describes the SQL index access, not the complete REST operation, which also performs consistency checks.
+
+It is not strictly constant-time paging. However, a deep page does not require a scan of all preceding entries.
+
+Do not use a large SQL OFFSET to skip records for KG3A1, and do not use Kafka offsets as SQL positions.
+
+Both adapters use this direct position-range technique for their event summary APIs.
+
+**KG3A2 — Paging duplicate event ID matches**
+
+The matching collection contains only rows belonging to the current enrichment with the requested event ID.
+
+Order those rows by their original SQL position and apply the page index and size within the filtered collection.
+
+The original positions may have gaps after filtering, so an absolute topic position range is not valid for this query.
+
+For example, an event ID found at positions 0, 100, and 450 has three matching rows.
+
+With index=1 and size=2, KG3A2 must return the record at position 450 and totalCount=3.
+
+The non-unique B-tree index on (topic_enrichment_id, event_id, position) supports lookup and ordered retrieval.
+
+Using LIMIT and OFFSET within the filtered collection is sufficient for MVP.
+
+The totalCount for KG3A2 is the exact count of matching records, not the full topic count.
+
+For an existing topic with usable enrichment, return HTTP 404 if no matching event ID exists.
+
+If matches exist but the requested page is beyond them, return HTTP 200 with an empty items array.
+
+Read the matching count and selected rows in a consistent SQL observation.
 
 The response has exactly the shared envelope properties: `index`, `size`, `totalCount`, `responseCount`, and `items`.
 
@@ -1058,9 +1138,17 @@ The original event_id column is intentionally non-unique.
 
 Use a non-unique index on (topic_enrichment_id, event_id, position) for ordered matching-event queries.
 
-The unique position constraint supports ordered summary paging within the parent.
+The unique position constraint provides the B-tree index on (topic_enrichment_id, position) used for direct summary range paging.
 
-Exact SQL implementation, indexing optimization, batch size, and migration tooling may be selected during coding.
+The KG3A1 query uses both position bounds and ORDER BY position, rather than scanning or skipping earlier pages.
+
+The non-unique event ID index supports exact-match counting and ordered detail paging, including duplicate event IDs.
+
+Build Jobs populate positions in one forward scan; the SQL position is not computed from the Kafka offset.
+
+See [Section 8.8](#88-pagination) for the pagination algorithm and its complexity.
+
+SQL access implementation, batch size, and migration tooling may be selected during coding.
 
 ### 9.5 Data Ownership
 
@@ -1652,7 +1740,9 @@ The [Tester README](https://github.com/orbartal/commerce-etlav-tester) owns the 
 
 This section specifies the Kafka-related interactions and the required outcomes.
 
-It does not define new MinIO operations. Those are pending the MinIO adapter review.
+The complementary [MinIO adapter](infra-gate-minio.md) defines MinIO-specific operations and the complete 42-Step integration plan.
+
+The approved Step numbering in this section is the target for the corresponding Tester README update.
 
 ### 15.1 Scenario Objective
 
@@ -1675,11 +1765,13 @@ Before the Kafka portion of a Test:
 - Tester is permitted to create the new Task.
 - Generator and Ingestor can be controlled through their existing REST APIs.
 
-Tester can use the General diagnostic APIs defined in the root README.
+Step 3 calls GG1A2 (GET /api/v1/state) and requires valid=true before continuing Setup.
 
-The health endpoint and the validity state answer different questions.
+The health endpoint GG1A1 (GET /actuator/health) remains available for manual diagnostics.
 
-A running service is not necessarily ready to perform operational Kafka requests.
+It is not a separate Step in the first E2E Test.
+
+Health and validity answer different questions. A running service is not necessarily ready to handle operational requests.
 
 ### 15.3 Setup Phase
 
@@ -1698,15 +1790,25 @@ A separate TaskStep polls KG2A2 once per invocation, subject to Test failure and
 - FAILED: Fail the Step and retain the diagnostic.
 - Unexpected status, request error, or exhausted polling budget: Fail the Step.
 
-The added polling Step must be reflected in the Tester README. The Clean Job admission Step does not wait for completion.
+The Clean Job admission Step does not wait for completion.
+
+Steps 12–14 are separate: submit the Kafka Clean Job, poll its status, then independently verify emptiness.
 
 After the completion status, verify empty=true through KG1A2.
 
 Continue the remaining Setup actions only after successful Kafka cleanup and verification.
 
-The MinIO setup and cleanup sequence remains subject to its separate adapter specification.
+Complete the corresponding MinIO cleanup after the Kafka cleanup:
 
-Enable the participating services according to the Test's execution plan.
+- Step 15: Submit the MinIO Clean Job through MG1A4.
+- Step 16: Poll MG2A2 until NOT_ENRICHED.
+- Step 17: Verify empty=true through MG1A3.
+
+For both adapters, NOT_ENRICHED alone does not certify that the source is empty.
+
+After both sources are empty, enable Ingestor consumption (Step 18) and verify its running, valid state (Step 19).
+
+Then enable Generator publication (Step 20).
 
 ### 15.4 Scenario Phase
 
@@ -1726,15 +1828,21 @@ A separate TaskStep polls KG2A2 once per invocation. Repeat while ENRICHING and 
 
 FAILED, an unexpected status, an API error, or an exhausted polling budget fails the Step.
 
-Require the expected successful enrichment and retrieve its exact total count.
+Require the expected successful Kafka enrichment and retrieve its exact total count.
 
-Use KG3A1 to read the complete ordered Kafka event ID series through pagination.
+Steps 27 and 28 submit the Kafka Build Job and poll until READY.
+
+Before retrieving Kafka or MinIO event data, submit the MinIO Build Job (Step 29, MG2A1).
+
+Poll MG2A2 until READY (Step 30). The jobs run sequentially through the shared worker.
+
+Use KG3A1 (Step 31) to read the complete ordered Kafka event ID series through pagination.
 
 For the clean first Test, compare the count and event ordering with the Generator's expected event series.
 
 Duplicate IDs or missing expected records fail the first Test.
 
-Use KG3A2 to retrieve the details for each selected event UUID.
+Use KG3A2 (Step 32) to retrieve the details for each selected event UUID.
 
 For this Scenario, expect exactly one matching Kafka record per expected event UUID.
 
@@ -1748,9 +1856,17 @@ Compare the approved MVP fields:
 
 Kafka ordering is based on actual offsets. Generator ordering is based on eventSequence.
 
-The Test, not InfraGate, compares the logical event sequences.
+The Test, not InfraGate, compares the logical event sequences (Step 33).
 
-The eventual MinIO comparison is specified after the MinIO design review.
+Then validate MinIO using MG3A1 (Step 34) and MG3A2 (Step 35).
+
+InfraGate returns MinIO summary pages in lexicographic object-key order, which is not necessarily eventSequence order.
+
+Tester compares the same five original event fields and sorts the retrieved MinIO event details by eventSequence.
+
+Step 36 compares the logical MinIO series with the expected Generator sequence.
+
+The adapter-specific validation and retrieval contracts are defined in the [MinIO adapter document](infra-gate-minio.md).
 
 Tester can write all observed Ingestor counters into the report without imposing unnecessary equality assertions on every counter.
 
@@ -1774,7 +1890,11 @@ Treat an unexpected job failure or timeout as a Test failure.
 
 Preserve failure evidence and do not automatically clean failed data merely to make the system appear ready.
 
-Complete the Task report and apply the manual review policy when the Test fails.
+Step 40 checks the attempted Kafka jobs. Step 41 independently checks the attempted MinIO jobs.
+
+Each adapter uses one Teardown Step to check both its Build and Clean Job types.
+
+Step 42 generates and persists the final Task report, including failures. Apply the manual review policy when the Test fails.
 
 InfraGate does not update the Tester Task or Report tables.
 
@@ -1782,37 +1902,40 @@ InfraGate does not update the Tester Task or Report tables.
 
 **Table T17 — Kafka-related Test interactions**
 
-| Phase | API | Required successful outcome |
-|---|---|---|
-| Setup | GG1A1 | Service health check |
-| Setup | GG1A2 | Global valid=true |
-| Setup or investigation | KG1A1 | Actual Kafka partition offsets if needed |
-| Setup | KG1A3 | Clean Job accepted (HTTP 202) |
-| Setup | KG2A2 | Separate polling until NOT_ENRICHED |
-| Setup | KG1A2 | Topic emptiness confirmed |
-| Scenario | KG2A1 | Build Job accepted (HTTP 202) |
-| Scenario | KG2A2 | Separate polling until READY |
-| Scenario | KG3A1 | Expected count and ordered event IDs |
-| Scenario | KG3A2 | Actual records and selected payload fields |
-| Teardown | KG2A2 | No relevant job remains active, if one was attempted |
+| Step | Phase | API | Required successful outcome |
+|---:|---|---|---|
+| 3 | SETUP | GG1A2 | Global valid=true |
+| 12 | SETUP | KG1A3 | Clean Job accepted (HTTP 202) |
+| 13 | SETUP | KG2A2 | Separate polling until NOT_ENRICHED |
+| 14 | SETUP | KG1A2 | Topic emptiness confirmed |
+| 27 | SCENARIO | KG2A1 | Build Job accepted (HTTP 202) |
+| 28 | SCENARIO | KG2A2 | Separate polling until READY |
+| 31 | SCENARIO | KG3A1 | Expected count and complete event ID series |
+| 32 | SCENARIO | KG3A2 | Actual records and selected payload fields |
+| 33 | SCENARIO | None (local) | Kafka offset order matches the expected logical series |
+| 40 | TEARDOWN | KG2A2 | No Test-initiated Kafka job remains active, if one was attempted |
 
-The table gives the Kafka-related ordering and purpose. It does not duplicate the complete Tester TaskStep list.
+The table gives the Kafka-related Step numbering and required outcomes. It does not duplicate the complete Tester TaskStep list.
 
-KG1A1 provides direct offset diagnostics. It is not mandatory for every successful Test.
+GG1A1 provides service health diagnostics. KG1A1 provides actual Kafka partition-offset diagnostics.
 
-The complete list and numbering of Test Steps must be synchronized in Tester after the adapter review.
+Neither API is a mandatory separate Step in the first E2E Test.
 
-The current Kafka-only follow-up inserts one Setup Step:
+The complete approved Test contains 42 logical Steps:
 
-- Step 12: Submit Kafka cleanup through KG1A3.
-- Step 13: Poll KG2A2 for cleanup completion.
-- Step 14: Verify Kafka emptiness through KG1A2.
+- SETUP: Steps 1–20 (ON_SUCCESS).
+- SCENARIO: Steps 21–36 (ON_SUCCESS).
+- TEARDOWN: Steps 37–42 (ALWAYS).
 
-The previous 39-Step Test therefore has 40 provisional Steps.
+The inclusive SCENARIO boundaries are `new TestPhases(21, 36)`.
 
-Extend the existing Teardown check to both job types. Do not add a second Teardown Step merely for cleanup.
+The MinIO-related Steps are 15–17, 29–30, 34–36, and 41.
 
-The final Step count and phase boundaries depend on the later MinIO review.
+Step 42 is the final report Step.
+
+The complete Step list is recorded in the [MinIO adapter document](infra-gate-minio.md#93-complete-logical-step-list).
+
+The Tester README will be synchronized with this approved plan after InfraGate documentation is finalized.
 
 ### 15.7 E2E Sequence Diagram
 
@@ -1825,58 +1948,124 @@ sequenceDiagram
     participant I as Ingestor
     participant F as InfraGate
     participant K as Kafka
+    participant M as MinIO
 
-    Note over T,K: Setup - establish quiescence
-    T->>G: Disable publication
-    T->>I: Disable consumption
-    T->>G: Check publication state
-    T->>I: Check current event state
-    T->>F: GG1A1 and GG1A2 - readiness
-    T->>F: KG1A3 - submit Clean Job
+    Note over T,M: SETUP - Steps 1-20
+    Note over T,I: Steps 1-2 - Generator and Ingestor readiness
+    T->>F: 3 - GG1A2 GET state
+    F-->>T: valid=true
+    Note over T,G: Steps 4-6 - Retrieve Scenario and expected events
+    T->>G: 7 - Disable publication
+    T->>I: 8 - Disable consumption
+    T->>I: 9 - Poll until stopped and valid
+    T->>I: 10 - Reset processing data
+    T->>I: 11 - Verify event registry is empty
+    T->>F: 12 - KG1A3 submit Clean Job
     F-->>T: 202 Accepted
-    F->>K: Delete records asynchronously
-    loop Separate cleanup polling Step
-        T->>F: KG2A2 - GET status
-        F-->>T: Cleanup status
+    par Kafka Clean Job
+        F->>K: Delete records and verify emptiness
+        Note over F: Delete Kafka SQL index and parent
+    and Step 13 - Separate cleanup polling
+        loop Wait for completion
+            T->>F: KG2A2 GET status
+            F-->>T: Current status; require NOT_ENRICHED to finish
+        end
     end
-    T->>F: KG1A2 - GET empty
+    T->>F: 14 - KG1A2 GET empty
     F-->>T: empty=true
-    Note over T,F: Remaining Setup, including MinIO, follows the Test plan
-    T->>G: Enable publication
-    T->>I: Enable consumption
-    Note over T,K: Scenario - publish and process events
-    T->>G: Publish selected Scenario
+    T->>F: 15 - MG1A4 submit MinIO Clean Job
+    F-->>T: 202 Accepted
+    par MinIO Clean Job
+        F->>M: Delete dataset objects and verify emptiness
+        Note over F: Delete MinIO SQL index and parent
+    and Step 16 - Separate cleanup polling
+        loop Wait for completion
+            T->>F: MG2A2 GET status
+            F-->>T: Current status; require NOT_ENRICHED to finish
+        end
+    end
+    T->>F: 17 - MG1A3 GET empty
+    F-->>T: empty=true
+    T->>I: 18 - Enable consumption
+    T->>I: 19 - Poll until running and valid
+    T->>G: 20 - Enable publication
+
+    Note over T,M: SCENARIO - Steps 21-36
+    T->>G: 21 - Publish selected Scenario
     G->>K: Publish original events
     K-->>I: Consume original events
-    Note over I: Store processed events in MinIO
-    Note over T,I: Wait for publication and processing completion
-    T->>G: Disable publication
-    T->>I: Disable consumption
-    T->>G: Check publication state
-    T->>I: Check current event state
-    T->>F: KG2A1 - submit Build Job
+    I->>M: S3 PUT event objects
+    G-->>T: Publication result
+    T->>G: 22 - Disable publication
+    T->>I: 23 - Poll expected unique-event count
+    T->>I: 24 - Disable consumption
+    T->>I: 25 - Verify stopped and validate counters
+    T->>I: 26 - Retrieve and validate event IDs
+    T->>F: 27 - KG2A1 submit Build Job
     F-->>T: 202 Accepted
-    K-->>F: Scan actual records asynchronously
-    loop Separate enrichment polling Step
-        T->>F: KG2A2 - GET status
-        F-->>T: Enrichment status
+    par Kafka Build Job
+        K-->>F: Scan records in offset order
+        Note over F: Build and commit Kafka SQL index
+    and Step 28 - Separate enrichment polling
+        loop Wait for completion
+            T->>F: KG2A2 GET status
+            F-->>T: Current status; require READY to finish
+        end
     end
-    loop Summary pages
-        T->>F: KG3A1 - GET event IDs
+    T->>F: 29 - MG2A1 submit MinIO Build Job
+    F-->>T: 202 Accepted
+    par MinIO Build Job
+        F->>M: S3 list dataset object keys
+        Note over F: Build and commit MinIO SQL index
+    and Step 30 - Separate enrichment polling
+        loop Wait for completion
+            T->>F: MG2A2 GET status
+            F-->>T: Current status; require READY to finish
+        end
+    end
+    loop Step 31 - Kafka summary pages
+        T->>F: KG3A1 GET event IDs
         F-->>T: Ordered page
     end
-    loop Details pages for expected IDs
-        T->>F: KG3A2 - GET event details
+    loop Step 32 - Kafka details for expected IDs
+        T->>F: KG3A2 GET event details
         K-->>F: Read exact record offsets
         F-->>T: Payload and Kafka metadata
     end
-    Note over T,F: Tester compares actual and expected data
-    Note over T,I: Teardown and final Task report
+    Note over T: 33 - Validate Kafka ordering
+    loop Step 34 - MinIO summary pages
+        T->>F: MG3A1 GET event IDs
+        F-->>T: IDs in object-key order
+    end
+    loop Step 35 - MinIO details for expected IDs
+        T->>F: MG3A2 GET event details
+        F->>M: S3 GET event object
+        F-->>T: Payload and MinIO metadata
+    end
+    Note over T: 36 - Sort by eventSequence and validate logical order
+
+    Note over T,M: TEARDOWN - Steps 37-42
+    T->>G: 37 - Disable publication
+    T->>I: 38 - Disable consumption
+    T->>I: 39 - Poll until processing stops
+    opt Step 40 - Kafka job attempted
+        T->>F: KG2A2 - Poll until no active Kafka job
+    end
+    opt Step 41 - MinIO job attempted
+        T->>F: MG2A2 - Poll until no active MinIO job
+    end
+    Note over T: 42 - Generate and persist final report
 ```
 
-This diagram omits the complete Generator and Ingestor REST contracts and the MinIO-specific interactions.
+This diagram shows the successful execution order and the separate asynchronous job-polling Steps.
+
+The full Generator, Ingestor, and MinIO REST contracts are defined in their respective documents.
 
 The exact interleaving of publication and consumption depends on the Test configuration.
+
+If data processing has already finished, a polling Step can complete on its first invocation.
+
+Test failures follow the generic execution policies: remaining success-only Steps are skipped, and Teardown Steps execute.
 
 ### 15.8 Test Failure Policy
 
@@ -2056,7 +2245,7 @@ Additional infrastructure adapters can be documented in their own files under do
 ### Project documentation
 
 - [InfraGate main README](../README.md)
-- [InfraGate MinIO adapter](infra-gate-minio.md) — separate design review pending
+- [InfraGate MinIO adapter](infra-gate-minio.md) — complementary adapter specification
 - [CommerceETLAV Manager](https://github.com/orbartal/commerce-etlav-manager)
 - [Manager — Architecture](https://github.com/orbartal/commerce-etlav-manager/blob/main/docs/architecture.md)
 - [Manager — Events](https://github.com/orbartal/commerce-etlav-manager/blob/main/docs/events.md)
